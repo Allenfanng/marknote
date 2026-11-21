@@ -281,9 +281,13 @@ function App() {
     setActiveTabId(tabId)
     const handle = editorRef.current
     if (handle?.ready && fromTab?.viewMode === 'wysiwyg' && toTab?.viewMode === 'wysiwyg') {
-      // swapDocument 会重置全部插件状态：undo 栈、查找高亮、图表装饰、
-      // listener 的 prevDoc（换文档不触发 markdownUpdated，无需 baseline 补偿）
+      // swapDocument：swap 事务覆盖遗留回调 + updateState 清 undo 栈、
+      // 重置查找高亮/图表装饰/listener prevDoc
       handle.setMarkdown(toTab.content, getDocDir(toTab.filePath))
+      // 换文档后插件链会派发归一化事务（sync-heading-id 补 id 等）并触发
+      // markdownUpdated：baseline 期间序列化结果未变的回调不标脏——
+      // 否则每次切标签都会把新标签误标为已编辑（v1.11.0 回归）
+      editorBaselineRef.current = readEditorMarkdown()
       restoreWysiwygViewState(toTab.viewState, tabId)
     } else {
       resetEditor()
@@ -291,7 +295,7 @@ function App() {
     // 查找面板与标签绑定，切走即关闭
     setFindOpen(false)
     setFindShowReplace(false)
-  }, [captureViewState, saveCurrentEditorContent, resetEditor, restoreWysiwygViewState])
+  }, [captureViewState, saveCurrentEditorContent, resetEditor, readEditorMarkdown, restoreWysiwygViewState])
 
   useEffect(() => {
     document.body.setAttribute('data-theme', theme)

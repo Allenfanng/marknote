@@ -99,4 +99,12 @@ describe('swapDocument（切标签换文档）', () => {
     // 旧实现下 undo 返回 true（stale 事件被消费）——证明本测试盯的回归真实存在
     expect(undo(view.state, (tr) => view.dispatch(tr))).toBe(true)
   })
+
+  it('换文档后文档内容不含旧文档残留', () => {
+    const view = track(makeView(['docA left a long editing trail']))
+    view.dispatch(view.state.tr.insertText('PREFIX-', 0))
+    view.dispatch(view.state.tr.insertText('SUFFIX', view.state.doc.content.size - 1))
+    swapDocument(view, makeDoc(['clean B']))
+    expect(view.state.doc.textContent).toBe('clean B')
+  })
 })
