@@ -35,18 +35,23 @@ interface TableControlsProps {
 }
 
 function findTablePos(view: EditorView, tableEl: HTMLElement): number | null {
-  let found: number | null = null
-  view.state.doc.descendants((node, pos) => {
-    if (found !== null) return false
-    if (node.type.name !== 'table') return true
-    const dom = view.nodeDOM(pos)
-    if (dom instanceof HTMLElement && (dom === tableEl || dom.contains(tableEl))) {
-      found = pos
-      return false
+  // posAtDOM 反查是 O(文档深度)；此前版本在这里对全文档 descendants + nodeDOM
+  // 逐表扫描，鼠标每动一帧都要跑一遍（rAF 节流下依然是全文档遍历）
+  try {
+    const inside = view.posAtDOM(tableEl, 0)
+    // (tableEl, 0) 对应表格内容起点，-1 回到表格节点自身的位置
+    const before = Math.max(0, inside - 1)
+    const $pos = view.state.doc.resolve(before)
+    if ($pos.nodeAfter?.type.name === 'table') return before
+    // DOM 与文档映射不精确时（如表格嵌在引用块里），沿祖先链找 table 节点
+    for (let d = $pos.depth; d > 0; d--) {
+      if ($pos.node(d).type.name === 'table') return $pos.before(d)
     }
-    return true
-  })
-  return found
+    return null
+  } catch {
+    // posAtDOM 对不在文档里的 DOM 会抛错（如刚被移除的 drag-preview 模板）
+    return null
+  }
 }
 
 /** 用所有单元格的左边界切出列区间——rowspan / colspan 混用时也比按 cells 下标猜稳。 */

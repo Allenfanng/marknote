@@ -147,6 +147,7 @@ function App() {
     onChange: (markdown: string) => void
     editorRef: React.RefObject<EditorHandle | null>
     docDir: string | null
+    onReady?: () => void
   }> | null>(null)
 
   // Lazy-load Editor after mount and show window once rendered
@@ -174,8 +175,6 @@ function App() {
   }, [])
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0]
-  // 只取视图模式字符串做 effect 依赖：避免每次 tabs 更新都重挂轮询
-  const activeViewMode = activeTab?.viewMode
 
 
   const updateTab = useCallback((tabId: string, updates: Partial<Tab>) => {
@@ -282,10 +281,9 @@ function App() {
     setActiveTabId(tabId)
     const handle = editorRef.current
     if (handle?.ready && fromTab?.viewMode === 'wysiwyg' && toTab?.viewMode === 'wysiwyg') {
+      // swapDocument 会重置全部插件状态：undo 栈、查找高亮、图表装饰、
+      // listener 的 prevDoc（换文档不触发 markdownUpdated，无需 baseline 补偿）
       handle.setMarkdown(toTab.content, getDocDir(toTab.filePath))
-      handle.findSetQuery('', false) // 清掉上个标签残留的查找高亮
-      editorBaselineRef.current = readEditorMarkdown()
-      justLoadedRef.current = false
       restoreWysiwygViewState(toTab.viewState, tabId)
     } else {
       resetEditor()
@@ -293,7 +291,7 @@ function App() {
     // 查找面板与标签绑定，切走即关闭
     setFindOpen(false)
     setFindShowReplace(false)
-  }, [captureViewState, saveCurrentEditorContent, resetEditor, readEditorMarkdown, restoreWysiwygViewState])
+  }, [captureViewState, saveCurrentEditorContent, resetEditor, restoreWysiwygViewState])
 
   useEffect(() => {
     document.body.setAttribute('data-theme', theme)
@@ -359,13 +357,6 @@ function App() {
       alert('打开文件失败：' + path + '\n\n' + e)
     }
   }, [switchToTab, captureViewState, resetEditor])
-
-  // On startup, check if this window was opened with a file parameter
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search)
-    const fileParam = params.get('file')
-    if (fileParam) loadFile(fileParam)
-  }, [loadFile])
 
   // 会话恢复：上次打开的标签（含未保存草稿与各自的滚动位置）。
   // 未修改的文件从磁盘重读最新内容；dirty 文件恢复草稿并保持未保存状态
@@ -813,25 +804,17 @@ function App() {
     return () => clearInterval(id)
   }, [saveCurrentEditorContent, updateTab, readEditorMarkdown])
 
-  // Poll for editor readiness
-  useEffect(() => {
-    if (editorReady || activeViewMode !== 'wysiwyg') return
-    const id = setInterval(() => {
-      if (editorRef.current?.ready) {
-        setEditorReady(true)
-        // handle 提升为 state 供 Toolbar/TableControls 订阅
-        setEditorHandle(editorRef.current)
-        // 记录归一化 baseline，宽限期内据此过滤 Milkdown 的虚假回调
-        editorBaselineRef.current = readEditorMarkdown()
-        // Release justLoadedRef now; the baseline comparison in
-        // handleEditorChange absorbs Milkdown's spurious init-time
-        // markdownUpdated callbacks (fixes false "modified" state).
-        justLoadedRef.current = false
-        clearInterval(id)
-      }
-    }, 100)
-    return () => clearInterval(id)
-  }, [editorReady, activeViewMode, readEditorMarkdown])
+  // 编辑器就绪（Editor 每次挂载后回调一次，替代旧 100ms 轮询）：
+  // handle 提升为 state 供 Toolbar/TableControls 订阅；记录归一化 baseline，
+  // 宽限期内据此过滤 Milkdown 初始化时的虚假 markdownUpdated 回调
+  const handleEditorReady = useCallback(() => {
+    const handle = editorRef.current
+    if (!handle?.ready) return
+    setEditorReady(true)
+    setEditorHandle(handle)
+    editorBaselineRef.current = readEditorMarkdown()
+    justLoadedRef.current = false
+  }, [readEditorMarkdown])
 
   // 切换标签页 / 视图模式后立即按记忆值定位：源码模式直接恢复 textarea 的
   // 光标与滚动；WYSIWYG 此时容器里还是即时预览，先大致定位，编辑器就绪后
@@ -1142,6 +1125,7 @@ function App() {
                         onChange={handleEditorChange}
                         editorRef={editorRef}
                         docDir={getDocDir(activeTab.filePath)}
+                        onReady={handleEditorReady}
                       />
                     )}
                   </div>

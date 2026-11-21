@@ -1,31 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
+import { countStats } from '../lib/stats'
 
 interface StatusBarProps {
   content: string
   fontSize: number
   /** 活动标签 id：切换标签时清空选中统计（而非每次输入都清） */
   tabId: string
-}
-
-function countStats(text: string): { chars: number; words: number } {
-  // Remove markdown syntax for cleaner counting
-  const clean = text
-    .replace(/```[\s\S]*?```/g, (m) => m.replace(/```/g, ''))
-    .replace(/[#*_~`>[\]()!|-]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-
-  // Character count: all non-whitespace characters
-  const chars = clean.replace(/\s/g, '').length
-
-  // Word count: CJK characters counted individually, English words by spaces
-  const cjkMatch = clean.match(/[一-鿿㐀-䶿豈-﫿]/g)
-  const cjkCount = cjkMatch ? cjkMatch.length : 0
-  const withoutCjk = clean.replace(/[一-鿿㐀-䶿豈-﫿]/g, ' ')
-  const enWords = withoutCjk.split(/\s+/).filter((w) => w.length > 0)
-  const enCount = enWords.length
-
-  return { chars, words: cjkCount + enCount }
 }
 
 // Read the current text selection. Textareas (source mode) are not exposed by

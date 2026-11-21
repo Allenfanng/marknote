@@ -9,6 +9,7 @@
  *  - 导出 HTML 时保持原样（相对路径 + assets/ 同目录放置即可显示），不转换
  */
 import { convertFileSrc } from '@tauri-apps/api/core'
+import { isTauri } from './env'
 
 /** 已经是 WebView 可直接加载的协议 */
 const ABSOLUTE_URL = /^(https?:|data:|blob:|asset:|file:|http:\/\/asset\.localhost)/i
@@ -61,7 +62,7 @@ export function resolveImgSrc(rawSrc: string, docDir: string | null): string {
 /** 非 Tauri 环境（纯 vite dev）下 convertFileSrc 会抛错，兜底原样返回 */
 function safeConvert(absPath: string): string {
   try {
-    if (typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window)) return absPath
+    if (!isTauri()) return absPath
     return convertFileSrc(absPath)
   } catch {
     return absPath

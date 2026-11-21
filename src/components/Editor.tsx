@@ -46,6 +46,7 @@ import { EditorView as CodeMirrorView } from '@codemirror/view'
 import { diagramPlugin, diagramPluginKey } from '../lib/diagramPlugin'
 import { clearDiagramCache, setMermaidTheme } from '../lib/diagram'
 import { findPlugin, findPluginKey } from '../lib/findPlugin'
+import { swapDocument } from '../lib/swapDoc'
 import { resolveImgSrc } from '../lib/imgSrc'
 import { storePastedImage } from '../lib/imageInsert'
 import { readCspNonce } from '../lib/cspNonce'
@@ -136,8 +137,9 @@ export interface FindInfo {
 export interface EditorHandle {
   ready: boolean
   getMarkdown: () => string
-  /** 整体替换文档（切标签用）：不重建编辑器实例、不触发 markdownUpdated、不进 undo 历史。
-   *  docDir 一并同步，保证换文档后图片按新目录解析。 */
+  /** 整体替换文档（切标签用）：不重建编辑器实例。重置全部插件状态——
+   *  undo/redo 栈清空（新文档 = 全新编辑会话）、查找/图表装饰归零、
+   *  不触发 markdownUpdated。docDir 一并同步，保证换文档后图片按新目录解析。 */
   setMarkdown: (md: string, docDir?: string | null) => void
   toggleBold: () => void
   toggleItalic: () => void
@@ -240,6 +242,8 @@ interface EditorInnerProps {
   editorRef: React.RefObject<EditorHandle | null>
   /** 文档所在目录：相对路径图片据此解析为 asset URL、粘贴图片落盘位置 */
   docDir: string | null
+  /** 编辑器就绪回调（每次挂载触发一次），替代 App 侧的就绪轮询 */
+  onReady?: () => void
 }
 
 /** 图片 nodeView：把 attrs.src 的相对/本地路径解析成 asset:// URL 后再赋给 <img>。
@@ -327,7 +331,7 @@ async function writeClipboard(text: string) {
   }
 }
 
-function EditorInner({ defaultValue, onChange, editorRef, docDir }: EditorInnerProps) {
+function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: EditorInnerProps) {
   const crepeRef = useRef<Crepe | null>(null)
   // docDir 运行时 ref：useEditor 工厂依赖 []，闭包会捕获首次挂载的旧值；
   // 用 ref 让图片 nodeView / 粘贴插件总读到最新目录（新文档首次保存后即生效）
@@ -335,6 +339,8 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir }: EditorInnerP
   useEffect(() => { docDirRef.current = docDir }, [docDir])
   // 工具栏激活态订阅者（事件驱动，见 crepe.on 的 selectionUpdated/updated）
   const stateSubscribersRef = useRef(new Set<() => void>())
+  // 就绪只通知一次（每次挂载）：initialized 翻转后 ref 挡住后续重放
+  const readyFiredRef = useRef(false)
 
   // Tauri 注入的 CSP nonce 必须在建编辑器前取到：
   // 它挂在 index.html 自带的 <style> 上，随首屏 HTML 一起到达。
@@ -430,6 +436,14 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir }: EditorInnerP
     setInitialized(true)
   }
 
+  // 就绪回调：layout 阶段 useImperativeHandle 已把带 ready 的句柄写入
+  // editorRef，被动 effect 在其后运行，App 读到的必然是就绪句柄
+  useEffect(() => {
+    if (!initialized || readyFiredRef.current) return
+    readyFiredRef.current = true
+    onReady?.()
+  }, [initialized, onReady])
+
   // 开发模式调试钩子：自动化测试 / 控制台可直接读文档真相
   if (import.meta.env.DEV) {
     // eslint-disable-next-line react-hooks/immutability -- dev-only 调试钩子，渲染期挂 window 是有意为之
@@ -454,13 +468,11 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir }: EditorInnerP
         const view = ctx.get(editorViewCtx)
         const doc = parser(md)
         if (!doc) return
-        // addToHistory:false → listener 跳过（不触发 markdownUpdated）、不进 undo 历史
-        const tr = view.state.tr
-          .replaceWith(0, view.state.doc.content.size, doc.content)
-          .setMeta('addToHistory', false)
-        tr.setSelection(TextSelection.atStart(tr.doc))
-        view.dispatch(tr)
+        swapDocument(view, doc)
       })
+      // updateState 不产生 transaction，工具栏激活态等订阅者收不到
+      // selectionUpdated/updated，手动通知一次
+      stateSubscribersRef.current.forEach((cb) => cb())
     },
     toggleBold: () => { get()?.action(callCommand(toggleStrongCommand.key)) },
     toggleItalic: () => { get()?.action(callCommand(toggleEmphasisCommand.key)) },
@@ -687,9 +699,11 @@ interface EditorProps {
   editorRef: React.RefObject<EditorHandle | null>
   /** 文档所在目录：相对图片解析 / 粘贴图片落盘用 */
   docDir: string | null
+  /** 编辑器就绪回调（每次挂载触发一次），替代 App 侧的就绪轮询 */
+  onReady?: () => void
 }
 
-export default function Editor({ defaultValue, onChange, editorRef, docDir }: EditorProps) {
+export default function Editor({ defaultValue, onChange, editorRef, docDir, onReady }: EditorProps) {
   return (
     <MilkdownProvider>
       <EditorInner
@@ -697,6 +711,7 @@ export default function Editor({ defaultValue, onChange, editorRef, docDir }: Ed
         onChange={onChange}
         editorRef={editorRef}
         docDir={docDir}
+        onReady={onReady}
       />
     </MilkdownProvider>
   )
