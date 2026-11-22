@@ -37,6 +37,7 @@ import {
   deleteColumn,
   deleteTable,
   TableMap,
+  tableEditingKey,
 } from '@milkdown/kit/prose/tables'
 import { Plugin, Selection, TextSelection } from '@milkdown/kit/prose/state'
 import type { EditorView, NodeView } from '@milkdown/kit/prose/view'
@@ -301,6 +302,47 @@ function makeImagePastePlugin(docDirRef: React.RefObject<string | null>) {
   })
 }
 
+/**
+ * 表格内拖选：关掉 prosemirror-tables 的「拖拽 → 整格选择」（CellSelection），
+ * 让跨格拖选回归浏览器原生文本选择（Typora 风格：文字带选中高亮、可复制
+ * 任意跨格文字范围），而不是只有整格底色变蓝。
+ *
+ * tableEditing 插件在 mousedown 时挂 document 级 mousemove 钩子，之后把选区
+ * 转成 CellSelection。这里只把该插件的 mousedown 钩子换掉，其余能力全部保留：
+ *  - appendTransaction 里的 fixTables / normalizeSelection 结构安全兜底
+ *  - 三击仍可得到整格选择（handleTripleClick）
+ *  - Tab / Shift-Tab 换格来自 preset-gfm 的 tableKeymap，与插件无关
+ * 「Shift+点击选整格」随 mousedown 钩子一并停用（它就在同一处理函数里）。
+ *
+ * 与 features.table=false 是两层独立的修复：Crepe 的 Vue 包裹层会先吞掉格内
+ * mousedown（NodeSelection），而 tableEditing 再把拖拽转成 CellSelection。
+ * 早先只关掉前者，拖选变成整格蓝色——正是用户反馈「只是底色变蓝」的原因。
+ */
+function disableTableDragSelection(get: () => MilkdownEditor | undefined): boolean {
+  const editor = get()
+  if (!editor) return false
+  let patched = false
+  editor.action((ctx) => {
+    const view = ctx.get(editorViewCtx)
+    // Plugin.key / props 在 PM 运行时存在，但 @milkdown/kit 的 d.ts 未暴露，收窄类型
+    type PluginInternals = {
+      key?: string
+      props?: { handleDOMEvents?: Record<string, unknown> }
+    }
+    // tableEditing 插件的 PluginKey 内部名是 'selectingCells'，直接用导出的 key 比对
+    // （PluginKey.key 在 PM 运行时存在，d.ts 未暴露）
+    const tableEditingKeyStr = (tableEditingKey as unknown as { key: string }).key
+    const plugin = (view.state.plugins as unknown as PluginInternals[]).find(
+      (p) => p.key === tableEditingKeyStr,
+    )
+    const domEvents = plugin?.props?.handleDOMEvents
+    if (!domEvents || typeof domEvents.mousedown !== 'function') return
+    domEvents.mousedown = () => false
+    patched = true
+  })
+  return patched
+}
+
 function flashCopied(btn: HTMLElement) {
   btn.classList.remove('copied')
   // 强制重排，保证连续点击时每次都能重新触发反馈
@@ -450,6 +492,13 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
     readyFiredRef.current = true
     onReady?.()
   }, [initialized, onReady])
+
+  // 表格跨格拖选改走原生文本选择（只摘 tableEditing 的 mousedown 钩子）。
+  // 首次交互前完成；同一实例重复执行是幂等的。
+  useEffect(() => {
+    if (!initialized) return
+    disableTableDragSelection(get)
+  }, [initialized, get])
 
   // 开发模式调试钩子：自动化测试 / 控制台可直接读文档真相
   if (import.meta.env.DEV) {
