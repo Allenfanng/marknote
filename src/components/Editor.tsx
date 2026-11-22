@@ -382,6 +382,13 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
         'list-item': false,
         'image-block': false,
         placeholder: false,
+        // 关闭 Crepe 的 table 特性（Vue 包裹层 TableNodeView）。它的 stopEvent
+        // 会把格内 mousedown 吞成整格 NodeSelection（除非选区已是该格内的
+        // TextSelection），导致 prosemirror-tables 的跨格拖选追踪无法启动——
+        // 表现为「单格能选、跨行跨列概率性失败」。表格的 schema / tableEditing /
+        // columnResizing 来自 preset-gfm，与此特性无关，关闭后照常工作；
+        // 行列增删由我们自己的 TableControls 覆盖层提供。
+        table: false,
         // code-mirror 必须开启：Crepe 的 LaTeX 特性硬依赖它
         //（关闭时构建 editor 会抛 "You need to enable CodeMirror to use LaTeX feature"，
         // 整个编辑器初始化失败 → getMarkdown 抛错 → 源码模式切不进去）。

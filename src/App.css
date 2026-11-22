@@ -786,20 +786,38 @@ body {
 }
 
 .content-preview th, .content-preview td,
-.editor-wrapper .milkdown .milkdown-table-block th,
-.editor-wrapper .milkdown .milkdown-table-block td {
+.editor-wrapper .milkdown .ProseMirror th,
+.editor-wrapper .milkdown .ProseMirror td {
   border: 1px solid var(--border-color);
   padding: 8px 16px;
+  /* selectedCell 的 ::after 高亮覆盖层需要定位上下文 */
+  position: relative;
 }
 
-.editor-wrapper .milkdown .milkdown-table-block td {
+.editor-wrapper .milkdown .ProseMirror td {
   min-width: 60px;
 }
 
 .content-preview th,
-.editor-wrapper .milkdown .milkdown-table-block th {
+.editor-wrapper .milkdown .ProseMirror th {
   background: var(--bg-secondary);
   font-weight: 600;
+}
+
+/* 跨格选中的高亮（prosemirror-tables 给选中格加 .selectedCell）。
+   Crepe 的 table 特性已关闭（其 Vue 包裹层会吞掉格内 mousedown，
+   导致跨格拖选概率性失败），高亮样式由此处自包含提供，亮暗各一份。 */
+.editor-wrapper .milkdown .ProseMirror .selectedCell::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: rgba(74, 111, 165, 0.18);
+  pointer-events: none;
+}
+
+[data-theme='dark'] .editor-wrapper .milkdown .ProseMirror .selectedCell::after {
+  background: rgba(120, 160, 220, 0.28);
 }
 
 /* --- 表格边缘控件（加行 / 加列） ---

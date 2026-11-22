@@ -15,6 +15,7 @@ import FindReplace from './components/FindReplace'
 import { prepareDiagrams } from './lib/diagram'
 import { renderMarkdown } from './lib/markdown'
 import { getDocDir } from './lib/imgSrc'
+import { isTauri } from './lib/env'
 import { parseOutline, findHeadingLine } from './lib/outline'
 import { copyDroppedImage, isImagePath } from './lib/imageInsert'
 import { DIAGRAM_ZOOM_EVENT, type DiagramZoomDetail } from './lib/diagramActions'
@@ -934,6 +935,9 @@ function App() {
 
   // Tauri v2 drag-drop — .md opens in a tab; images land in the editor
   useEffect(() => {
+    // 纯浏览器 dev（npm run dev）没有 __TAURI_INTERNALS__：getCurrentWebview
+    // 会抛未捕获异常炸掉整棵 React 树（白屏）。拖拽能力只在 Tauri 里提供。
+    if (!isTauri()) return
     const webview = getCurrentWebview()
     const unlistenPromise = webview.onDragDropEvent((event) => {
       if (event.payload.type === 'enter') {
