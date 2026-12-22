@@ -8,7 +8,7 @@ interface SidebarProps {
   onFileOpen: (path: string) => void
   /** 文档标题大纲（App 层从当前内容解析） */
   outlineHeadings?: Array<{ level: number; text: string }>
-  onTocClick?: (text: string) => void
+  onTocClick?: (text: string, index: number) => void
 }
 
 type Tab = 'directory' | 'recent' | 'outline'
@@ -103,7 +103,7 @@ export default function Sidebar({ filePath, theme, onFileOpen, outlineHeadings, 
                 key={`${h.level}-${i}`}
                 className="sidebar-outline-item"
                 style={{ paddingLeft: 8 + (h.level - 1) * 12 }}
-                onClick={() => onTocClick?.(h.text)}
+                onClick={() => onTocClick?.(h.text, i)}
                 title={h.text}
               >
                 <span className={`sidebar-outline-level sidebar-outline-l${h.level}`}>{h.level}</span>

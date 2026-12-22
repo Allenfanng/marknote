@@ -47,6 +47,29 @@ export function joinRelPath(baseDir: string, rel: string): string {
   return prefix + stack.join('/')
 }
 
+/** 绝对本地路径 → file:// URL（外部浏览器打开的导出页用；逐段编码空格、中文等） */
+export function toFileUrl(absPath: string): string {
+  const normalized = absPath.replace(/\\/g, '/')
+  const encoded = normalized
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/')
+    .replace(/^([A-Za-z])%3A\//, '$1:/')
+  if (encoded.startsWith('//')) return `file:${encoded}`
+  if (encoded.startsWith('/')) return `file://${encoded}`
+  return `file:///${encoded}`
+}
+
+/** 导出 PDF 用：本地图片解析成 file URL（导出页在临时目录，相对路径会失效） */
+export function resolveImgSrcFile(rawSrc: string, docDir: string | null): string {
+  const src = rawSrc.replace(/&amp;/g, '&').trim()
+  if (!src) return rawSrc
+  if (ABSOLUTE_URL.test(src)) return src
+  if (WIN_ABSOLUTE.test(src) || UNIX_ABSOLUTE.test(src)) return toFileUrl(src)
+  if (docDir) return toFileUrl(joinRelPath(docDir, src))
+  return src
+}
+
 /** markdown 里的 src（可能已被 HTML 转义）→ WebView 可加载的 URL */
 export function resolveImgSrc(rawSrc: string, docDir: string | null): string {
   const src = rawSrc.replace(/&amp;/g, '&').trim()

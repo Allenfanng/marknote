@@ -10,7 +10,10 @@
 import MarkdownIt from 'markdown-it'
 import katexPlugin from '@traptitech/markdown-it-katex'
 import { escapeHtml, sanitizeSvg, diagramPlaceholderRegex } from './diagram'
-import { resolveImgSrc } from './imgSrc'
+import { resolveImgSrc, resolveImgSrcFile } from './imgSrc'
+
+/** asset：编辑器内预览（Tauri asset 协议）；keep：导出 HTML 原样保留；file：导出 PDF 用 file URL */
+export type ImageMode = 'asset' | 'keep' | 'file'
 
 const md: MarkdownIt = new MarkdownIt({
   html: false, // 不渲染原始 HTML 标签（防 XSS，与编辑器行为一致）
@@ -49,8 +52,12 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
   const token = tokens[idx]
   const srcIdx = token.attrIndex('src')
   if (srcIdx >= 0 && token.attrs) {
-    const baseDir = (env as { imgBaseDir?: string | null } | undefined)?.imgBaseDir ?? null
-    token.attrs[srcIdx][1] = resolveImgSrc(token.attrs[srcIdx][1], baseDir)
+    const ctx = env as { imgBaseDir?: string | null; imageMode?: ImageMode } | undefined
+    const baseDir = ctx?.imgBaseDir ?? null
+    const mode = ctx?.imageMode ?? 'asset'
+    const raw = token.attrs[srcIdx][1]
+    if (mode === 'file') token.attrs[srcIdx][1] = resolveImgSrcFile(raw, baseDir)
+    else if (mode === 'asset') token.attrs[srcIdx][1] = resolveImgSrc(raw, baseDir)
   }
   return defaultImage(tokens, idx, options, env, self)
 }
@@ -59,12 +66,14 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
  * 渲染 markdown 为 HTML。
  * @param md markdown 原文
  * @param diagramBlocks prepareDiagrams 预渲染的图表 HTML（按占位符下标回填）
- * @param imgBaseDir 文档所在目录（本地图片解析用）；导出时为 null（保持相对路径）
+ * @param imgBaseDir 文档所在目录（本地图片解析用）
+ * @param imageMode 图片地址处理方式，见 ImageMode
  */
 export function renderMarkdown(
   source: string,
   diagramBlocks: string[] = [],
   imgBaseDir: string | null = null,
+  imageMode: ImageMode = 'asset',
 ): string {
   // 先摘出 YAML frontmatter，否则 markdown-it 会把 --- 之间的行渲染成
   // 段落/表格，结尾 --- 变成 hr
@@ -76,7 +85,7 @@ export function renderMarkdown(
     body = source.slice(fmMatch[0].length)
   }
 
-  const html = md.render(body, { imgBaseDir })
+  const html = md.render(body, { imgBaseDir, imageMode })
   if (diagramBlocks.length === 0) return frontmatterHtml + html
   // 回填图表占位符（markdown-it 会把私用区字符原样带进文本节点）
   return (

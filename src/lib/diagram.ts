@@ -112,6 +112,11 @@ export function clearDiagramCache(): void {
   svgCache.clear()
 }
 
+/** 当前渲染主题：插件用它区分 widget，切主题后强制重建 */
+export function getMermaidTheme(): 'default' | 'dark' {
+  return mermaidTheme
+}
+
 /** 已渲染过的图直接命中缓存，避免每次重绘都跑一遍 mermaid。 */
 export function getCachedMermaid(code: string): string | undefined {
   return svgCache.get(`${mermaidTheme}|${code}`)

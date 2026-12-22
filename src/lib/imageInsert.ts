@@ -73,6 +73,18 @@ export async function copyDroppedImage(srcPath: string, docDir: string): Promise
   }
 }
 
+/** 源码模式：在光标/选区处插入图片语法，返回新文本与新光标位置 */
+export function insertMarkdownImage(
+  text: string,
+  start: number,
+  end: number,
+  relPath: string,
+  alt = 'image',
+): { text: string; cursor: number } {
+  const snippet = `![${alt}](${relPath})`
+  return { text: text.slice(0, start) + snippet + text.slice(end), cursor: start + snippet.length }
+}
+
 /** 判断路径是否为受支持的图片文件（用于拖拽分流） */
 export function isImagePath(path: string): boolean {
   return /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(path)

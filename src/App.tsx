@@ -19,7 +19,7 @@ import { isTauri } from './lib/env'
 import { parseOutline, findHeadingLine } from './lib/outline'
 import { diskState, parseDisk, readBack, toDisk, type EditorSnapshot } from './lib/documentState'
 import { parseSession, serializeSession } from './lib/session'
-import { copyDroppedImage, isImagePath } from './lib/imageInsert'
+import { copyDroppedImage, insertMarkdownImage, isImagePath } from './lib/imageInsert'
 import { DIAGRAM_ZOOM_EVENT, type DiagramZoomDetail } from './lib/diagramActions'
 import './App.css'
 
@@ -663,7 +663,7 @@ function App() {
       const md = currentText()
       if (md === undefined) return
       const { text, blocks } = await prepareDiagrams(md)
-      const html = renderMarkdown(text, blocks)
+      const html = renderMarkdown(text, blocks, null, 'keep')
       const css = getExportCss()
       await invoke('export_html', { markdown: html, css })
     } catch (e) {
@@ -676,15 +676,17 @@ function App() {
     try {
       const md = currentText()
       if (md === undefined) return
+      // 导出页写在临时目录，相对图片路径会失效 → 用 file:// 绝对路径
+      const tab = findTab(activeTabIdRef.current)
       const { text, blocks } = await prepareDiagrams(md)
-      const html = renderMarkdown(text, blocks)
+      const html = renderMarkdown(text, blocks, getDocDir(tab?.filePath ?? null), 'file')
       const css = getExportCss()
       await invoke('export_pdf', { markdown: html, css })
     } catch (e) {
       console.error('Export PDF failed:', e)
       alert('导出 PDF 失败：' + e + '\n\n将在浏览器中打开，请在打印对话框中选择"另存为 PDF"。')
     }
-  }, [currentText])
+  }, [currentText, findTab])
 
   const handleOpen = useCallback(async () => {
     try {
@@ -900,20 +902,41 @@ function App() {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [handleSave, handleOpen, handleNewTab, toggleViewMode, handleTabClose, switchToTab])
 
-  // 拖入的图片：复制到 assets/ 后经编辑器插入（编辑器未就绪则忽略插入）
+  // 拖入的图片：复制到 assets/ 后插入；源码模式插入 markdown 语法
+  const insertDroppedImage = useCallback((tabId: string, rel: string) => {
+    if (activeTabIdRef.current !== tabId) return
+    const tab = findTab(tabId)
+    if (!tab) return
+    if (tab.viewMode === 'source') {
+      const ta = sourceTextareaRef.current
+      const start = ta ? ta.selectionStart : tab.text.length
+      const end = ta ? ta.selectionEnd : tab.text.length
+      const next = insertMarkdownImage(tab.text, start, end, rel)
+      updateTab(tabId, { text: next.text, isDirty: next.text !== tab.savedText })
+      requestAnimationFrame(() => {
+        const el = sourceTextareaRef.current
+        if (!el) return
+        el.focus()
+        el.setSelectionRange(next.cursor, next.cursor)
+      })
+    } else if (editorRef.current?.ready) {
+      editorRef.current.insertImage(rel)
+    }
+  }, [findTab, updateTab])
+
   const handleDroppedImages = useCallback(async (imgPaths: string[]) => {
-    const docDir = getDocDir(activeTabIdRef.current
-      ? tabsRef.current.find((t) => t.id === activeTabIdRef.current)?.filePath ?? null
-      : null)
-    if (!docDir) {
+    const tab = findTab(activeTabIdRef.current)
+    const docDir = getDocDir(tab?.filePath ?? null)
+    if (!tab || !docDir) {
       alert('请先保存文档（Ctrl+S），再拖入图片 —— 图片将写入文档目录下的 assets/ 文件夹。')
       return
     }
+    const tabId = tab.id
     for (const p of imgPaths) {
       const rel = await copyDroppedImage(p, docDir)
-      if (rel) editorRef.current?.insertImage(rel)
+      if (rel) insertDroppedImage(tabId, rel)
     }
-  }, [])
+  }, [findTab, insertDroppedImage])
 
   // Tauri v2 drag-drop — .md opens in a tab; images land in the editor
   useEffect(() => {
@@ -1003,12 +1026,19 @@ function App() {
     const t = setTimeout(() => setOutlineContent(currentContent), 300)
     return () => clearTimeout(t)
   }, [currentContent])
-  const outlineHeadings = useMemo(() => parseOutline(outlineContent), [outlineContent])
+  // WYSIWYG 的大纲直接取编辑器文档里的标题（与显示文字一致，带格式的标题也能对上）；
+  // 源码模式仍按 markdown 文本解析
+  const outlineHeadings = useMemo(() => {
+    if (activeTab?.viewMode === 'wysiwyg' && editorReady && editorHandle) {
+      return editorHandle.getHeadings()
+    }
+    return parseOutline(outlineContent)
+  }, [activeTab?.viewMode, editorReady, editorHandle, outlineContent])
 
-  // 大纲跳转：WYSIWYG 滚动到标题节点；源码模式定位到对应行
-  const handleTocClick = useCallback((text: string) => {
+  // 大纲跳转：WYSIWYG 按标题序号滚动；源码模式定位到对应行
+  const handleTocClick = useCallback((text: string, index: number) => {
     if (activeTab?.viewMode === 'wysiwyg') {
-      editorRef.current?.scrollToHeading(text)
+      editorRef.current?.scrollToHeading(index)
       return
     }
     const ta = sourceTextareaRef.current

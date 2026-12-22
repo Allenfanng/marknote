@@ -51,12 +51,13 @@ import { swapDocument } from '../lib/swapDoc'
 import { applyMarkdownStyle } from '../lib/markdownStyle'
 import { resolveImgSrc } from '../lib/imgSrc'
 import { storePastedImage } from '../lib/imageInsert'
-import { readCspNonce } from '../lib/cspNonce'
+import type { OutlineHeading } from '../lib/outline'
 
 import '@milkdown/crepe/theme/common/reset.css'
 import '@milkdown/crepe/theme/common/prosemirror.css'
 import '@milkdown/crepe/theme/classic.css'
 import '@milkdown/crepe/theme/classic-dark.css'
+import 'katex/dist/katex.min.css'
 
 // --- YAML frontmatter support ---
 // Without this, a leading `--- ... ---` block is parsed by CommonMark as
@@ -169,8 +170,10 @@ export interface EditorHandle {
   runTableOp: (op: TableOp, index: number, tablePos: number) => void
   /** 主题切换后让图表按新配色重绘 */
   setTheme: (theme: 'light' | 'dark') => void
-  /** 大纲跳转：滚动到指定标题并同步光标 */
-  scrollToHeading: (text: string) => void
+  /** 文档里的标题（所见即所得模式的大纲来源） */
+  getHeadings: () => OutlineHeading[]
+  /** 大纲跳转：滚动到第 index 个标题（按文档顺序，重名标题也能定位） */
+  scrollToHeading: (index: number) => void
   /** 查找替换（WYSIWYG）：设置查询词并重算匹配 */
   findSetQuery: (query: string, caseSensitive: boolean) => void
   /** 查找替换（WYSIWYG）：当前匹配总数与激活下标（无匹配时 active 为 -1） */
@@ -392,10 +395,6 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
   // 就绪只通知一次（每次挂载）：initialized 翻转后 ref 挡住后续重放
   const readyFiredRef = useRef(false)
 
-  // Tauri 注入的 CSP nonce 必须在建编辑器前取到：
-  // 它挂在 index.html 自带的 <style> 上，随首屏 HTML 一起到达。
-  const [cspNonce] = useState(() => readCspNonce())
-
   // 代码块工具栏是 Vue 组件动态渲染的，用事件委托在 capture 阶段接管复制点击：
   // 自己读 CodeMirror 文档内容写入剪贴板（含失焦兜底），并立即给按钮反馈，
   // 避免依赖 Crepe 的 onCopy 成功回调（失焦时不会触发）。
@@ -448,16 +447,10 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
       },
       featureConfigs: {
         cursor: { virtual: false },
-        // CodeMirror 6 靠运行时动态创建 <style> 注入自己的主题（StyleModule），
-        // 而这些 <style> 不带 nonce → 被 Tauri 的 CSP 拒绝（style-src 里出现 nonce 时
-        // 'unsafe-inline' 会被忽略）→ 代码块丢失 .cm-content/.cm-gutters 等全部样式，
-        // 行号竖着堆成一列、代码正文被挤到视口外。
-        // 把 Tauri 注入的同一个 nonce 交给 EditorView.cspNonce，CM 创建的 <style>
-        // 就会带上 nonce，从而通过 CSP。
+        // 运行时注入 <style> / 内联 style 的库（CodeMirror、KaTeX、Mermaid）依赖
+        // CSP 的 style-src 保留 'unsafe-inline'，见 tauri.conf.json 的
+        // dangerousDisableAssetCspModification
         'code-mirror': {
-          extensions: cspNonce
-            ? [CodeMirrorView.cspNonce.of(cspNonce)]
-            : [],
           // 工具栏文案中文化（复制交互由上面的事件委托接管）
           copyText: '复制',
           searchPlaceholder: '搜索语言',
@@ -617,20 +610,37 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
       })
     },
 
-    scrollToHeading: (text) => {
+    getHeadings: () => {
+      const view = get()?.ctx.get(editorViewCtx)
+      const out: OutlineHeading[] = []
+      view?.state.doc.descendants((node) => {
+        if (node.type.name === 'heading') {
+          out.push({ level: Number(node.attrs.level), text: node.textContent })
+        }
+      })
+      return out
+    },
+
+    scrollToHeading: (index) => {
       get()?.action((ctx) => {
         const view = ctx.get(editorViewCtx)
+        let i = 0
+        let target = -1
         view.state.doc.descendants((node, pos) => {
           if (node.type.name !== 'heading') return true
-          if (node.textContent !== text) return true
-          const dom = view.nodeDOM(pos)
-          if (dom instanceof HTMLElement) {
-            dom.scrollIntoView({ behavior: 'smooth', block: 'start' })
-            const $p = view.state.doc.resolve(pos + 1)
-            view.dispatch(view.state.tr.setSelection(TextSelection.near($p)))
+          if (i++ === index) {
+            target = pos
+            return false
           }
-          return false
+          return true
         })
+        if (target < 0) return
+        const dom = view.nodeDOM(target)
+        if (dom instanceof HTMLElement) {
+          dom.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        }
+        const $p = view.state.doc.resolve(target + 1)
+        view.dispatch(view.state.tr.setSelection(TextSelection.near($p)))
         view.focus()
       })
     },

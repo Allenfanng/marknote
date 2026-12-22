@@ -1,7 +1,7 @@
 import { $prose } from '@milkdown/utils'
 import { Plugin, PluginKey, TextSelection, type EditorState } from '@milkdown/kit/prose/state'
 import { Decoration, DecorationSet, type EditorView } from '@milkdown/kit/prose/view'
-import { getDiagramLang, renderMermaid, getCachedMermaid, sanitizeSvg, escapeHtml } from './diagram'
+import { getDiagramLang, renderMermaid, getCachedMermaid, getMermaidTheme, sanitizeSvg, escapeHtml } from './diagram'
 import { serializeSvg, exportSvgFile, openDiagramViewer } from './diagramActions'
 
 /**
@@ -59,10 +59,10 @@ function hash(s: string): string {
   return (h >>> 0).toString(36)
 }
 
-function makeWidget(code: string, lang: 'mermaid' | 'svg', pos: number): HTMLElement {
+function makeWidget(code: string, lang: 'mermaid' | 'svg'): HTMLElement {
   const wrap = document.createElement('div')
   wrap.className = 'diagram-preview'
-  wrap.setAttribute(DIAGRAM_POS_ATTR, String(pos))
+  wrap.setAttribute(DIAGRAM_POS_ATTR, '')
   wrap.title = '点击编辑图表源码'
   // widget 挂在 contenteditable 里，必须显式关掉编辑能力，否则浏览器会
   // 往里插文本、ProseMirror 却看不到
@@ -118,11 +118,10 @@ function makeWidget(code: string, lang: 'mermaid' | 'svg', pos: number): HTMLEle
       })
   })
 
-  // 编辑源码：和点图一样，把光标送进被隐藏的代码块
+  // 编辑源码：和点图一样，把光标送进被隐藏的代码块。位置在事件到达时现查
+  // （DOM 可能是早先版本留下的节点，闭包里的 pos 会过期）
   editBtn.addEventListener('click', () => {
-    wrap.dispatchEvent(
-      new CustomEvent('diagram-edit-request', { bubbles: true, detail: { pos } })
-    )
+    wrap.dispatchEvent(new CustomEvent('diagram-edit-request', { bubbles: true }))
   })
 
   const onRendered = () => {
@@ -185,12 +184,14 @@ function build(state: EditorState): DiagramState {
 
     const code = node.textContent
     decos.push(Decoration.node(pos, to, { class: 'diagram-source-hidden' }))
+    // 主题进 key：切主题后 key 变化，ProseMirror 才会换掉旧 widget DOM 重新渲染
+    const theme = lang === 'mermaid' ? `-${getMermaidTheme()}` : ''
     decos.push(
-      Decoration.widget(pos, () => makeWidget(code, lang, pos), {
+      Decoration.widget(pos, () => makeWidget(code, lang), {
         // side: -1 —— widget 作为 <pre> 的前置兄弟节点插入，否则会被塞进
         // 那个 display:none 的代码块里一起隐藏掉
         side: -1,
-        key: `diagram-${lang}-${hash(code)}`,
+        key: `diagram-${lang}-${hash(code)}${theme}`,
         ignoreSelection: true,
       })
     )
@@ -198,6 +199,17 @@ function build(state: EditorState): DiagramState {
   })
 
   return { decos: DecorationSet.create(state.doc, decos), ranges }
+}
+
+/**
+ * widget DOM 的当前文档位置。widget 元素本身不随编辑更新属性，而 ranges 与
+ * 页面上的 widget 一一对应且同为文档顺序，所以按序号现查（编辑上方内容后仍准确）。
+ */
+function widgetPos(view: EditorView, wrap: HTMLElement): number | null {
+  const ranges = diagramPluginKey.getState(view.state)?.ranges ?? []
+  const widgets = Array.from(view.dom.querySelectorAll(`[${DIAGRAM_POS_ATTR}]`))
+  const idx = widgets.indexOf(wrap)
+  return idx >= 0 && idx < ranges.length ? ranges[idx][0] : null
 }
 
 /**
@@ -245,8 +257,8 @@ export const diagramPlugin = $prose(() => {
           if (target?.closest?.(`[${DIAGRAM_ACTION_ATTR}]`)) return false
           const wrap = target?.closest?.(`[${DIAGRAM_POS_ATTR}]`) as HTMLElement | null
           if (!wrap) return false
-          const pos = Number(wrap.getAttribute(DIAGRAM_POS_ATTR))
-          if (!Number.isFinite(pos) || pos < 0 || pos >= view.state.doc.content.size) return false
+          const pos = widgetPos(view, wrap)
+          if (pos === null) return false
           event.preventDefault()
           focusCodeBlock(view, pos)
           return true
@@ -257,9 +269,10 @@ export const diagramPlugin = $prose(() => {
     view(editorView) {
       const dom = editorView.dom
       const onEdit = (event: Event) => {
-        const detail = (event as CustomEvent<{ pos?: number }>).detail
-        if (!detail || typeof detail.pos !== 'number') return
-        focusCodeBlock(editorView, detail.pos)
+        const target = event.target as HTMLElement | null
+        const wrap = target?.closest?.(`[${DIAGRAM_POS_ATTR}]`) as HTMLElement | null
+        const pos = wrap ? widgetPos(editorView, wrap) : null
+        if (pos !== null) focusCodeBlock(editorView, pos)
       }
       dom.addEventListener('diagram-edit-request', onEdit)
       return {

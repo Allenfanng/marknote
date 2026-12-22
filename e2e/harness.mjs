@@ -10,7 +10,15 @@ import { fileURLToPath } from 'node:url'
 const DIST = fileURLToPath(new URL('../dist', import.meta.url))
 const EDGE = process.env.EDGE_PATH ?? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
 const NONCE = 'abc123'
-const CSP = `default-src 'self'; img-src 'self' data: blob: http: https:; style-src 'self' 'unsafe-inline' 'nonce-${NONCE}'; script-src 'self' 'nonce-${NONCE}'; connect-src 'self'; font-src 'self' data:`
+// 按 tauri.conf.json 的 security 配置模拟打包版行为：Tauri 会给 index.html 的内联
+// 脚本/样式加 nonce 并把 nonce 写进 CSP，除非该指令在 dangerousDisableAssetCspModification 里。
+const tauriConf = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../src-tauri/tauri.conf.json', import.meta.url)), 'utf8'))
+const security = tauriConf.app.security
+const disabled = security.dangerousDisableAssetCspModification
+const styleNonceDisabled = disabled === true || (Array.isArray(disabled) && disabled.includes('style-src'))
+const CSP = security.csp
+  .replace(/(style-src [^;]*)/, (m) => (styleNonceDisabled ? m : `${m} 'nonce-${NONCE}'`))
+  .replace(/(script-src [^;]*)/, `$1 'nonce-${NONCE}'`)
 const TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf' }
 const VK = { Enter: 13, Escape: 27, End: 35, Home: 36, f: 70, n: 78, s: 83, w: 87, z: 90, '/': 191 }
 export const CTRL = 2
@@ -20,12 +28,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 /** 注入到页面里的假后端（会被 toString 后执行，不能引用外部变量） */
 function mockBackend(seed) {
   const m = (window.__mock = {
-    files: seed.files || {}, encodings: seed.encodings || {}, mtimes: {}, writes: [], sessions: [],
+    files: seed.files || {}, encodings: seed.encodings || {}, mtimes: {}, writes: [], sessions: [], exports: [], csp: [],
     listeners: {}, alerts: [], confirms: [], confirmAnswer: false, closed: false,
   })
   const callbacks = new Map()
   const wait = (ms) => new Promise((r) => setTimeout(r, ms || 0))
   let nextId = 0
+  document.addEventListener('securitypolicyviolation', (e) => m.csp.push(e.violatedDirective))
   window.alert = (s) => m.alerts.push(String(s))
   window.confirm = (s) => { m.confirms.push(String(s)); return m.confirmAnswer }
   if (seed.fastAutosave) {
@@ -64,6 +73,8 @@ function mockBackend(seed) {
           return null
         case 'get_file_mtimes': return args.paths.map((p) => (p in m.files ? m.mtimes[p] || 1 : null))
         case 'save_file_dialog': return 'C:/docs/new.md'
+        case 'export_html':
+        case 'export_pdf': m.exports.push({ cmd, ...args }); return null
         case 'get_session': return seed.session || null
         case 'save_session': m.sessions.push(args.session); return null
         case 'confirm_close': m.closed = true; return null
@@ -84,7 +95,9 @@ export async function launch() {
     if (!file.startsWith(path.resolve(DIST)) || !fs.existsSync(file)) { res.writeHead(404); return res.end() }
     let body = fs.readFileSync(file)
     if (file.endsWith('index.html')) {
-      body = body.toString().replace('<style>', `<style nonce="${NONCE}">`).replace('<script>', `<script nonce="${NONCE}">`)
+      body = body.toString()
+        .replace('<style>', styleNonceDisabled ? '<style>' : `<style nonce="${NONCE}">`)
+        .replace('<script>', `<script nonce="${NONCE}">`)
     }
     res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] ?? 'application/octet-stream', 'Content-Security-Policy': CSP })
     res.end(body)
