@@ -17,6 +17,8 @@ import { renderMarkdown } from './lib/markdown'
 import { getDocDir } from './lib/imgSrc'
 import { isTauri } from './lib/env'
 import { parseOutline, findHeadingLine } from './lib/outline'
+import { diskState, parseDisk, readBack, toDisk, type EditorSnapshot } from './lib/documentState'
+import { parseSession, serializeSession } from './lib/session'
 import { copyDroppedImage, isImagePath } from './lib/imageInsert'
 import { DIAGRAM_ZOOM_EVENT, type DiagramZoomDetail } from './lib/diagramActions'
 import './App.css'
@@ -63,56 +65,30 @@ async function getFileMtime(path: string): Promise<number | null> {
   }
 }
 
-/* ---------------- 会话持久化（未保存草稿随标签一起存） ---------------- */
-
-interface SavedSession {
-  activeTabId: string
-  tabs: Array<{
-    /** 持久化 id：恢复时复用，activeTabId 才能匹配到正确标签（T1-5） */
-    id: string
-    filePath: string | null
-    content: string
-    sourceContent: string
-    isDirty: boolean
-    viewMode: 'wysiwyg' | 'source'
-    viewState?: TabViewState
-  }>
-}
-
-function serializeSession(tabs: Tab[], activeTabId: string): string {
-  const session: SavedSession = {
-    activeTabId,
-    tabs: tabs
-      // 无文件且未修改的空白标签没有恢复价值
-      .filter((t) => t.filePath !== null || t.isDirty)
-      .map((t) => ({
-        id: t.id,
-        filePath: t.filePath,
-        content: t.content,
-        sourceContent: t.sourceContent,
-        isDirty: t.isDirty,
-        viewMode: t.viewMode,
-        viewState: t.viewState,
-      })),
-  }
-  return JSON.stringify(session)
-}
-
 function createTab(overrides?: Partial<Tab>): Tab {
-  const content = '# Welcome to MarkNote\n\nStart typing...\n'
+  const text = '# Welcome to MarkNote\n\nStart typing...\n'
   return {
     id: nextTabId(),
     filePath: null,
-    content,
-    sourceContent: content,
+    text,
+    savedText: text,
+    eol: '\n',
     isDirty: false,
     viewMode: 'wysiwyg',
     ...overrides,
   }
 }
 
+/** 读磁盘文件并换算成内存形式 */
+async function readDoc(path: string) {
+  const res = await invoke<{ content: string; encoding: string }>('read_file', { path })
+  return { ...parseDisk(res.content), encoding: res.encoding }
+}
+
+type SaveResult = 'saved' | 'cancelled' | 'conflict' | 'failed'
+
 function App() {
-  const [tabs, setTabs] = useState<Tab[]>([createTab()])
+  const [tabs, setTabs] = useState<Tab[]>(() => [createTab()])
   // useState initializer args are evaluated on every render — guard for the
   // empty-tabs state (all tabs closed).
   const [activeTabId, setActiveTabId] = useState(tabs[0]?.id ?? '')
@@ -136,11 +112,12 @@ function App() {
   // 查找替换面板（WYSIWYG 与源码模式通用）
   const [findOpen, setFindOpen] = useState(false)
   const [findShowReplace, setFindShowReplace] = useState(false)
-  const justLoadedRef = useRef(true)
-  // 编辑器 ready 时的归一化内容快照：Milkdown 初始化期会发若干虚假
-  // markdownUpdated（内容 === baseline），据此与用户真实输入区分，
-  // 避免旧「500ms 时间窗」方案在窗口期内吞掉用户输入
-  const editorBaselineRef = useRef<string | null>(null)
+  /** 编辑器当前装载的文档快照；null = 编辑器里没有可读回的文档 */
+  const snapshotRef = useRef<EditorSnapshot | null>(null)
+  /** 会话恢复完成前不得写会话，否则会用启动时的空白标签覆盖它 */
+  const sessionRestoredRef = useRef(false)
+  /** 正在写盘的标签：外部变更轮询要跳过，避免把自己的写入当成外部修改 */
+  const savingRef = useRef(new Set<string>())
   const editorScrollRef = useRef<HTMLElement>(null)
   const sourceTextareaRef = useRef<HTMLTextAreaElement>(null)
   const [EditorModule, setEditorModule] = useState<React.ComponentType<{
@@ -161,8 +138,18 @@ function App() {
   const tabsRef = useRef(tabs)
   const activeTabIdRef = useRef(activeTabId)
 
-  useEffect(() => { tabsRef.current = tabs }, [tabs])
-  useEffect(() => { activeTabIdRef.current = activeTabId }, [activeTabId])
+  // 标签与激活态的唯一写入口：ref 同步更新，读到的永远是最新值
+  const commitTabs = useCallback((fn: (prev: Tab[]) => Tab[]) => {
+    tabsRef.current = fn(tabsRef.current)
+    setTabs(tabsRef.current)
+  }, [])
+
+  const activate = useCallback((tabId: string) => {
+    activeTabIdRef.current = tabId
+    setActiveTabId(tabId)
+  }, [])
+
+  const findTab = useCallback((tabId: string) => tabsRef.current.find((t) => t.id === tabId), [])
 
   // 图表预览的「放大」按钮 → 打开全屏查看器
   useEffect(() => {
@@ -177,12 +164,9 @@ function App() {
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0]
 
-
   const updateTab = useCallback((tabId: string, updates: Partial<Tab>) => {
-    setTabs((prev) =>
-      prev.map((t) => (t.id === tabId ? { ...t, ...updates } : t))
-    )
-  }, [])
+    commitTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, ...updates } : t)))
+  }, [commitTabs])
 
   /**
    * 读取编辑器里的最新 markdown。
@@ -202,16 +186,31 @@ function App() {
     }
   }, [])
 
-  const saveCurrentEditorContent = useCallback(() => {
-    const md = readEditorMarkdown()
-    if (md === null) return
-    updateTab(activeTabIdRef.current, { content: md })
-  }, [updateTab, readEditorMarkdown])
+  const takeSnapshot = useCallback((tab: Tab) => {
+    const markdown = readEditorMarkdown()
+    snapshotRef.current = markdown === null
+      ? null
+      : { tabId: tab.id, markdown, text: tab.text, isDirty: tab.isDirty }
+  }, [readEditorMarkdown])
+
+  /**
+   * 把编辑器里的内容读回所属标签，返回本次序列化结果。
+   * 任何离开编辑器的动作之前都要调用：listener 回调有 200ms 防抖，不能靠它。
+   */
+  const flushEditor = useCallback((): string | null => {
+    const snapshot = snapshotRef.current
+    if (!snapshot) return null
+    const markdown = readEditorMarkdown()
+    if (markdown === null) return null
+    const next = readBack(snapshot, markdown)
+    const tab = findTab(snapshot.tabId)
+    if (tab && (tab.text !== next.text || tab.isDirty !== next.isDirty)) updateTab(tab.id, next)
+    return markdown
+  }, [readEditorMarkdown, findTab, updateTab])
 
   const resetEditor = useCallback(() => {
+    snapshotRef.current = null
     setEditorReady(false)
-    justLoadedRef.current = true
-    editorBaselineRef.current = null
     setEditorHandle(null)
     setEditorKey((k) => k + 1)
   }, [])
@@ -219,7 +218,7 @@ function App() {
   // 记住当前标签页离开时的视图状态（滚动位置 + 光标/选区），
   // 切回时由下方两个恢复 effect 还原
   const captureViewState = useCallback(() => {
-    const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current)
+    const tab = findTab(activeTabIdRef.current)
     if (!tab) return
     const viewState: TabViewState = { ...tab.viewState }
     if (tab.viewMode === 'wysiwyg') {
@@ -242,7 +241,7 @@ function App() {
       }
     }
     updateTab(tab.id, { viewState })
-  }, [updateTab])
+  }, [findTab, updateTab])
 
   // 恢复 WYSIWYG 视图状态（选区 + 滚动）。图片/图表异步加载期间文档高度仍增长，
   // scrollTop 会被夹紧——用 rAF 重写直到定位准确且高度稳定（上限约 1s 防空转）。
@@ -270,25 +269,23 @@ function App() {
     requestAnimationFrame(apply)
   }, [])
 
-  // 统一的切换标签路径：捕获离开状态 → 保存内容 → 激活目标标签。
+  // 统一的切换标签路径：捕获离开状态 → 读回内容 → 激活目标标签。
   // 两个都是 WYSIWYG 且编辑器就绪 → 实例常驻、换文档（无重建/无预览闪烁）；
   // 否则（涉及源码模式/编辑器未就绪）走重建。点击/侧边栏/拖放/滚轮都走这里。
   const switchToTab = useCallback((tabId: string) => {
     if (tabId === activeTabIdRef.current) return
-    const fromTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current)
-    const toTab = tabsRef.current.find((t) => t.id === tabId)
+    const fromTab = findTab(activeTabIdRef.current)
+    const toTab = findTab(tabId)
+    if (!toTab) return
     captureViewState()
-    saveCurrentEditorContent()
-    setActiveTabId(tabId)
+    flushEditor()
+    activate(tabId)
     const handle = editorRef.current
-    if (handle?.ready && fromTab?.viewMode === 'wysiwyg' && toTab?.viewMode === 'wysiwyg') {
+    if (handle?.ready && fromTab?.viewMode === 'wysiwyg' && toTab.viewMode === 'wysiwyg') {
       // swapDocument：swap 事务覆盖遗留回调 + updateState 清 undo 栈、
       // 重置查找高亮/图表装饰/listener prevDoc
-      handle.setMarkdown(toTab.content, getDocDir(toTab.filePath))
-      // 换文档后插件链会派发归一化事务（sync-heading-id 补 id 等）并触发
-      // markdownUpdated：baseline 期间序列化结果未变的回调不标脏——
-      // 否则每次切标签都会把新标签误标为已编辑（v1.11.0 回归）
-      editorBaselineRef.current = readEditorMarkdown()
+      handle.setMarkdown(toTab.text, getDocDir(toTab.filePath))
+      takeSnapshot(toTab)
       restoreWysiwygViewState(toTab.viewState, tabId)
     } else {
       resetEditor()
@@ -296,7 +293,7 @@ function App() {
     // 查找面板与标签绑定，切走即关闭
     setFindOpen(false)
     setFindShowReplace(false)
-  }, [captureViewState, saveCurrentEditorContent, resetEditor, readEditorMarkdown, restoreWysiwygViewState])
+  }, [findTab, captureViewState, flushEditor, activate, takeSnapshot, resetEditor, restoreWysiwygViewState])
 
   useEffect(() => {
     document.body.setAttribute('data-theme', theme)
@@ -332,113 +329,121 @@ function App() {
         switchToTab(existing.id)
         return
       }
-      const res = await invoke<{ content: string; encoding: string }>('read_file', { path })
-      const text = res.content
+      // mtime 先于内容读取：两步之间被改写时只会多报一次，不会漏掉
       const mtime = await getFileMtime(path)
-      // 决策与副作用都在 updater 外完成：StrictMode 会双调用 updater，其内必须纯
-      const snapshot = tabsRef.current
-      const soleTab = snapshot.length === 1 ? snapshot[0] : null
+      const { text, eol, encoding } = await readDoc(path)
+      // 读盘期间同一文件的另一次打开可能已经建好标签
+      const opened = tabsRef.current.find((t) => t.filePath === path)
+      if (opened) {
+        switchToTab(opened.id)
+        return
+      }
+      flushEditor()
+      const soleTab = tabsRef.current.length === 1 ? tabsRef.current[0] : null
       const shouldReplace =
         isFirstStartupFileOpen && !!soleTab && soleTab.filePath === null && !soleTab.isDirty
       if (shouldReplace) isFirstStartupFileOpen = false
-      const newTab = shouldReplace
-        ? null
-        : createTab({ filePath: path, content: text, sourceContent: text, encoding: res.encoding, lastMtimeMs: mtime })
-      const targetTabId = shouldReplace ? soleTab!.id : newTab!.id
-      setTabs((prev) =>
-        shouldReplace
-          ? prev.map((t) => (t.id === targetTabId ? { ...t, filePath: path, content: text, sourceContent: text, encoding: res.encoding, lastMtimeMs: mtime } : t))
-          : [...prev, newTab!],
-      )
-      // 目标是另一个标签页（而非启动时替换唯一空白标签）才需要记住离开位置
-      if (targetTabId !== activeTabIdRef.current) {
+      const file = { filePath: path, text, savedText: text, eol, encoding, lastMtimeMs: mtime }
+      let targetTabId: string
+      if (shouldReplace) {
+        targetTabId = soleTab.id
+        updateTab(targetTabId, file)
+      } else {
+        const newTab = createTab(file)
+        targetTabId = newTab.id
         captureViewState()
+        commitTabs((prev) => [...prev, newTab])
       }
-      setActiveTabId(targetTabId)
+      activate(targetTabId)
       resetEditor()
       invoke('add_recent_file', { path }).catch(console.error)
     } catch (e) {
       console.error('Failed to load file:', e)
       alert('打开文件失败：' + path + '\n\n' + e)
     }
-  }, [switchToTab, captureViewState, resetEditor])
+  }, [switchToTab, flushEditor, updateTab, captureViewState, commitTabs, activate, resetEditor])
 
   // 会话恢复：上次打开的标签（含未保存草稿与各自的滚动位置）。
-  // 未修改的文件从磁盘重读最新内容；dirty 文件恢复草稿并保持未保存状态
+  // 文件一律重读磁盘；未保存标签在其上叠加草稿
   const restoreSession = useCallback(async () => {
     try {
       const raw = await invoke<string | null>('get_session')
       if (!raw) return
-      const parsed = JSON.parse(raw) as SavedSession
-      if (!parsed?.tabs?.length) return
+      const session = parseSession(raw)
       // 复用持久化 id 前先把计数器抬到最大 id 之后，避免后续新建标签撞号
-      for (const st of parsed.tabs) {
+      for (const st of session.tabs) {
         const n = Number(String(st.id ?? '').replace(/^tab-/, ''))
         if (Number.isFinite(n) && n > tabIdCounter) tabIdCounter = n
       }
       const restored: Tab[] = []
-      for (const st of parsed.tabs) {
-        // 旧版会话不含 id：此时不覆盖，让 createTab 生成新 id（activeTabId 回退首个）
-        const idOverride = st.id ? { id: st.id } : {}
+      for (const st of session.tabs) {
+        // 更早的会话不含 id：此时不覆盖，让 createTab 生成新 id
+        const common = {
+          ...(st.id ? { id: st.id } : {}),
+          viewMode: st.viewMode,
+          viewState: st.viewState,
+        }
+        const draft = st.draft === undefined ? undefined : parseDisk(st.draft).text
         if (!st.filePath) {
-          // 从未保存过的新建文档：恢复草稿
-          restored.push(createTab({
-            ...idOverride,
-            content: st.content,
-            sourceContent: st.sourceContent,
-            isDirty: st.isDirty,
-            viewMode: st.viewMode,
-            viewState: st.viewState,
-          }))
+          if (draft !== undefined) {
+            restored.push(createTab({ ...common, text: draft, savedText: '', isDirty: true }))
+          }
           continue
         }
         const mtime = await getFileMtime(st.filePath)
-        if (!st.isDirty) {
-          try {
-            const res = await invoke<{ content: string; encoding: string }>('read_file', { path: st.filePath })
-            restored.push(createTab({
-              ...idOverride,
-              filePath: st.filePath,
-              content: res.content,
-              sourceContent: res.content,
-              encoding: res.encoding,
-              viewMode: st.viewMode,
-              viewState: st.viewState,
-              lastMtimeMs: mtime,
-            }))
-          } catch {
-            // 文件已不存在，跳过该标签
-          }
-        } else {
-          // dirty 文件：恢复草稿内容，保留未保存标记
+        const disk = await readDoc(st.filePath).catch(() => null)
+        const file = {
+          ...common,
+          filePath: st.filePath,
+          savedText: disk?.text ?? '',
+          eol: disk?.eol,
+          encoding: disk?.encoding,
+        }
+        if (draft !== undefined) {
+          // 基准沿用草稿当时的版本：应用关闭期间文件被改过就能发现
+          // 旧格式草稿没有基准版本，无从判断磁盘是否被改过，按已改过处理
+          const unknownBase = st.lastMtimeMs == null && !!disk && disk.text !== draft
           restored.push(createTab({
-            ...idOverride,
-            filePath: st.filePath,
-            content: st.content,
-            sourceContent: st.sourceContent,
+            ...file,
+            eol: disk?.eol ?? '\n',
+            text: draft,
             isDirty: true,
-            viewMode: st.viewMode,
-            viewState: st.viewState,
-            lastMtimeMs: mtime,
+            lastMtimeMs: unknownBase ? 0 : st.lastMtimeMs ?? mtime,
+            externalChanged: unknownBase,
           }))
+        } else if (disk) {
+          // 文件已不存在的未修改标签直接丢弃
+          restored.push(createTab({ ...file, eol: disk.eol, text: disk.text, lastMtimeMs: mtime }))
         }
       }
       if (restored.length === 0) return
       isFirstStartupFileOpen = false
-      setTabs(restored)
-      setActiveTabId(restored.find((t) => t.id === parsed.activeTabId)?.id ?? restored[0].id)
+      sessionRestoredRef.current = true
+      commitTabs(() => restored)
+      activate(restored.find((t) => t.id === session.activeTabId)?.id ?? restored[0].id)
+      // 编辑器可能已带着启动页内容挂载，必须按恢复出来的文档重建
+      resetEditor()
     } catch (e) {
       console.error('restore session failed:', e)
+    } finally {
+      sessionRestoredRef.current = true
+    }
+  }, [commitTabs, activate, resetEditor])
+
+  const persistSession = useCallback(async () => {
+    if (!sessionRestoredRef.current) return
+    try {
+      await invoke('save_session', { session: serializeSession(tabsRef.current, activeTabIdRef.current) })
+    } catch (e) {
+      console.error('save session failed:', e)
     }
   }, [])
 
   // 会话保存（标签结构 + 未保存草稿），防抖 2s
   useEffect(() => {
-    const handle = setTimeout(() => {
-      invoke('save_session', { session: serializeSession(tabs, activeTabId) }).catch(console.error)
-    }, 2000)
+    const handle = setTimeout(persistSession, 2000)
     return () => clearTimeout(handle)
-  }, [tabs, activeTabId])
+  }, [tabs, activeTabId, persistSession])
 
   // 外部文件变更检测：每 5s 批量查询所有打开文件的 mtime，
   // 变了就在编辑器顶部提示重新加载/忽略
@@ -454,7 +459,9 @@ function App() {
         })
         opened.forEach((t, i) => {
           const mtime = list[i]
-          if (mtime != null && mtime !== t.lastMtimeMs) {
+          const current = findTab(t.id)
+          if (!current || savingRef.current.has(t.id) || current.lastMtimeMs !== t.lastMtimeMs) return
+          if (diskState(mtime, current.lastMtimeMs) === 'changed' && mtime !== current.ignoredMtimeMs) {
             updateTab(t.id, { externalChanged: true })
           }
         })
@@ -463,37 +470,108 @@ function App() {
       }
     }, 5000)
     return () => clearInterval(id)
-  }, [updateTab])
+  }, [findTab, updateTab])
 
   // 外部变更提示条：从磁盘重新加载当前标签
   const handleReloadFromDisk = useCallback(async () => {
-    const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current)
+    const tab = findTab(activeTabIdRef.current)
     if (!tab?.filePath) return
     try {
-      const res = await invoke<{ content: string; encoding: string }>('read_file', { path: tab.filePath })
       const mtime = await getFileMtime(tab.filePath)
+      const { text, eol, encoding } = await readDoc(tab.filePath)
       updateTab(tab.id, {
-        content: res.content,
-        sourceContent: res.content,
+        text,
+        savedText: text,
+        eol,
+        encoding,
         isDirty: false,
-        encoding: res.encoding,
         lastMtimeMs: mtime,
         externalChanged: false,
+        ignoredMtimeMs: null,
         viewState: undefined,
       })
-      resetEditor()
+      if (activeTabIdRef.current === tab.id) resetEditor()
     } catch (e) {
       alert('重新加载失败：' + e)
     }
-  }, [updateTab, resetEditor])
+  }, [findTab, updateTab, resetEditor])
 
-  // 外部变更提示条：忽略（记住新 mtime，提示消失，保留编辑器内容）
+  // 外部变更提示条：忽略只是收起提示，基准版本不变，写盘前仍会确认
   const handleIgnoreExternalChange = useCallback(async () => {
-    const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current)
+    const tab = findTab(activeTabIdRef.current)
     if (!tab?.filePath) return
     const mtime = await getFileMtime(tab.filePath)
-    updateTab(tab.id, { externalChanged: false, lastMtimeMs: mtime })
-  }, [updateTab])
+    updateTab(tab.id, { externalChanged: false, ignoredMtimeMs: mtime })
+  }, [findTab, updateTab])
+
+  /**
+   * 唯一的写盘入口。interactive=false（自动保存）时不弹任何对话框，
+   * 遇到外部修改直接放弃。
+   */
+  const saveTab = useCallback(async (tabId: string, interactive: boolean): Promise<SaveResult> => {
+    flushEditor()
+    const tab = findTab(tabId)
+    if (!tab) return 'cancelled'
+    let path = tab.filePath
+    savingRef.current.add(tabId)
+    try {
+      if (!path) {
+        if (!interactive) return 'cancelled'
+        path = await invoke<string | null>('save_file_dialog')
+        if (!path) return 'cancelled'
+      } else {
+        const mtimeNow = await getFileMtime(path)
+        const state = diskState(mtimeNow, tab.lastMtimeMs)
+        // 未修改的标签永不写盘；磁盘版本更新时改为提示重新加载
+        if (!tab.isDirty && state !== 'missing') {
+          if (state === 'changed') updateTab(tabId, { externalChanged: true })
+          return 'saved'
+        }
+        if (state === 'changed') {
+          if (!interactive) {
+            // 用户点过「忽略」的版本不再弹提示，但同样不覆盖
+            if (mtimeNow !== tab.ignoredMtimeMs) updateTab(tabId, { externalChanged: true })
+            return 'conflict'
+          }
+          if (!window.confirm(`${path}\n\n该文件已被其他程序修改。用当前内容覆盖吗？`)) return 'cancelled'
+        }
+      }
+
+      // 上面的 await 期间用户可能又输入了内容
+      const markdown = flushEditor()
+      const owner = snapshotRef.current
+      const latest = findTab(tabId)
+      if (!latest) return 'cancelled'
+      const { text } = latest
+      await invoke('write_file', { path, content: toDisk(text, latest.eol, latest.encoding) })
+      const mtime = await getFileMtime(path)
+
+      // markdown 是编辑器里那个标签的内容，保存后台标签时它并不属于 tabId
+      const snapshot = snapshotRef.current
+      if (markdown !== null && snapshot === owner && owner?.tabId === tabId) {
+        snapshotRef.current = { tabId, markdown, text, isDirty: false }
+      } else if (snapshot?.tabId === tabId && snapshot.text === text) {
+        snapshotRef.current = { ...snapshot, isDirty: false }
+      }
+      flushEditor()
+      const current = findTab(tabId)
+      updateTab(tabId, {
+        filePath: path,
+        savedText: text,
+        isDirty: current?.text !== text,
+        lastMtimeMs: mtime,
+        externalChanged: false,
+        ignoredMtimeMs: null,
+      })
+      return 'saved'
+    } catch (e) {
+      console.error('Save failed:', path, e)
+      if (interactive) alert('保存失败：' + path + '\n\n' + e)
+      return 'failed'
+    } finally {
+      savingRef.current.delete(tabId)
+    }
+  }, [flushEditor, findTab, updateTab])
 
   // Listen for file-opened event (file association / OS open)
   useEffect(() => {
@@ -525,6 +603,12 @@ function App() {
     }
   }, [loadFile, restoreSession])
 
+  // 会话落盘后再销毁窗口（不等 2s 防抖）
+  const quit = useCallback(async () => {
+    await persistSession()
+    invoke('confirm_close').catch(console.error)
+  }, [persistSession])
+
   // 窗口 X：Rust 侧已 prevent_close，这里检查未保存标签，确认后才真正销毁
   useEffect(() => {
     let unlisten: (() => void) | undefined
@@ -532,11 +616,11 @@ function App() {
     async function setup() {
       try {
         const fn = await listen('close-requested', () => {
-          const dirty = tabsRef.current.filter((t) => t.isDirty)
-          if (dirty.length > 0) {
+          flushEditor()
+          if (tabsRef.current.some((t) => t.isDirty)) {
             setExitConfirm(true)
           } else {
-            invoke('confirm_close').catch(console.error)
+            void quit()
           }
         })
         if (!cancelled) unlisten = fn
@@ -547,57 +631,37 @@ function App() {
     }
     setup()
     return () => { cancelled = true; unlisten?.() }
-  }, [])
+  }, [flushEditor, quit])
 
   // 「保存并退出」：逐个保存未保存标签（未落盘的依次弹另存对话框），全部成功才退出
   const handleExitSave = useCallback(async () => {
     setExitConfirm(false)
-    const dirtyTabs = tabsRef.current.filter((t) => t.isDirty).map((t) => ({ ...t }))
-    let failed = false
-    for (const tab of dirtyTabs) {
-      let content = tab.viewMode === 'source' ? tab.sourceContent : tab.content
-      if (tab.id === activeTabIdRef.current && tab.viewMode === 'wysiwyg') {
-        content = readEditorMarkdown() ?? content
-      }
-      let path = tab.filePath
-      if (!path) {
-        try {
-          path = await invoke<string | null>('save_file_dialog')
-          if (!path) return // 用户取消保存 → 中止整个退出
-        } catch {
-          return
-        }
-      }
-      try {
-        await invoke('write_file', { path, content })
-        updateTab(tab.id, { filePath: path, isDirty: false })
-      } catch (e) {
-        failed = true
-        console.error('Save on exit failed:', e)
-        alert('保存失败，已取消退出：' + path + '\n\n' + e)
-      }
+    flushEditor()
+    for (const tab of tabsRef.current.filter((t) => t.isDirty)) {
+      if (await saveTab(tab.id, true) !== 'saved') return
     }
-    if (failed) return
-    // 退出前立即落一次会话（不等 2s 防抖），下次启动恢复现场
-    invoke('save_session', { session: serializeSession(tabsRef.current, activeTabIdRef.current) })
-      .catch(console.error)
-    invoke('confirm_close').catch(console.error)
-  }, [updateTab, readEditorMarkdown])
+    flushEditor()
+    if (tabsRef.current.some((t) => t.isDirty)) return
+    await quit()
+  }, [flushEditor, saveTab, quit])
 
+  // 「直接退出」：草稿留在会话里，下次启动恢复
   const handleExitDiscard = useCallback(() => {
     setExitConfirm(false)
-    invoke('save_session', { session: serializeSession(tabsRef.current, activeTabIdRef.current) })
-      .catch(console.error)
-    invoke('confirm_close').catch(console.error)
-  }, [])
+    flushEditor()
+    void quit()
+  }, [flushEditor, quit])
+
+  /** 当前文档的最新内容 */
+  const currentText = useCallback(() => {
+    flushEditor()
+    return findTab(activeTabIdRef.current)?.text
+  }, [flushEditor, findTab])
 
   const handleExportHtml = useCallback(async () => {
     try {
-      const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current)
-      if (!tab) return
-      const md = tab.viewMode === 'wysiwyg'
-        ? (readEditorMarkdown() ?? tab.content)
-        : tab.sourceContent
+      const md = currentText()
+      if (md === undefined) return
       const { text, blocks } = await prepareDiagrams(md)
       const html = renderMarkdown(text, blocks)
       const css = getExportCss()
@@ -606,15 +670,12 @@ function App() {
       console.error('Export HTML failed:', e)
       alert('导出 HTML 失败：' + e)
     }
-  }, [readEditorMarkdown])
+  }, [currentText])
 
   const handleExportPdf = useCallback(async () => {
     try {
-      const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current)
-      if (!tab) return
-      const md = tab.viewMode === 'wysiwyg'
-        ? (readEditorMarkdown() ?? tab.content)
-        : tab.sourceContent
+      const md = currentText()
+      if (md === undefined) return
       const { text, blocks } = await prepareDiagrams(md)
       const html = renderMarkdown(text, blocks)
       const css = getExportCss()
@@ -623,85 +684,46 @@ function App() {
       console.error('Export PDF failed:', e)
       alert('导出 PDF 失败：' + e + '\n\n将在浏览器中打开，请在打印对话框中选择"另存为 PDF"。')
     }
-  }, [readEditorMarkdown])
+  }, [currentText])
 
   const handleOpen = useCallback(async () => {
     try {
       const path = await invoke<string | null>('open_file_dialog')
-      if (!path) return
-      const existingTab = tabsRef.current.find((t) => t.filePath === path)
-      if (existingTab) {
-        switchToTab(existingTab.id)
-      } else {
-        await loadFile(path)
-      }
+      if (path) await loadFile(path)
     } catch (e) {
       console.error('Open failed:', e)
     }
-  }, [loadFile, switchToTab])
+  }, [loadFile])
 
-  const handleSave = useCallback(async () => {
-    try {
-      const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current)
-      if (!tab) return
-
-      let content: string
-      if (tab.viewMode === 'wysiwyg') {
-        content = readEditorMarkdown() ?? tab.content
-      } else {
-        content = tab.sourceContent
-      }
-
-      let path = tab.filePath
-      if (!path) {
-        path = await invoke<string | null>('save_file_dialog')
-        if (!path) return
-      }
-
-      await invoke('write_file', { path, content })
-      const mtime = await getFileMtime(path)
-      // 竞态防御：若保存期间用户又输入了新内容，不清 isDirty、不回写旧内容
-      const current = tabsRef.current.find((t) => t.id === tab.id)
-      const currentContent = current
-        ? (current.viewMode === 'source' ? current.sourceContent : current.content)
-        : content
-      if (currentContent === content) {
-        updateTab(tab.id, { filePath: path, isDirty: false, lastMtimeMs: mtime })
-      }
-    } catch (e) {
-      console.error('Save failed:', e)
-      alert('保存失败：' + e)
-    }
-  }, [updateTab, readEditorMarkdown])
+  const handleSave = useCallback(() => {
+    void saveTab(activeTabIdRef.current, true)
+  }, [saveTab])
 
   const handleNewTab = useCallback(() => {
     captureViewState()
-    saveCurrentEditorContent()
-    const newTab = createTab({
-      content: '# Untitled\n\n',
-      sourceContent: '# Untitled\n\n',
-    })
-    setTabs((prev) => [...prev, newTab])
-    setActiveTabId(newTab.id)
+    flushEditor()
+    const text = '# Untitled\n\n'
+    const newTab = createTab({ text, savedText: text })
+    commitTabs((prev) => [...prev, newTab])
+    activate(newTab.id)
     resetEditor()
-  }, [captureViewState, saveCurrentEditorContent, resetEditor])
+  }, [captureViewState, flushEditor, commitTabs, activate, resetEditor])
 
   const closeTab = useCallback((tabId: string) => {
-    const prev = tabsRef.current
-    const idx = prev.findIndex((t) => t.id === tabId)
+    const idx = tabsRef.current.findIndex((t) => t.id === tabId)
     if (idx < 0) return
-    const remaining = prev.filter((t) => t.id !== tabId)
-    // updater 只做纯过滤；激活态切换/重建等副作用放在外面（StrictMode 安全）
-    setTabs((p) => p.filter((t) => t.id !== tabId))
+    commitTabs((prev) => prev.filter((t) => t.id !== tabId))
     if (tabId === activeTabIdRef.current) {
       // 全部关闭 → 空状态（不自动新建）；否则激活相邻标签
-      setActiveTabId(remaining.length === 0 ? '' : remaining[Math.min(idx, remaining.length - 1)].id)
+      const remaining = tabsRef.current
+      activate(remaining.length === 0 ? '' : remaining[Math.min(idx, remaining.length - 1)].id)
       resetEditor()
     }
-  }, [resetEditor])
+  }, [commitTabs, activate, resetEditor])
 
   const handleTabClose = useCallback((tabId: string) => {
-    const tab = tabsRef.current.find((t) => t.id === tabId)
+    flushEditor()
+    const tab = findTab(tabId)
     if (!tab) return
     if (tab.isDirty) {
       const fileName = tab.filePath ? tab.filePath.split(/[\\/]/).pop()! : '未命名'
@@ -709,33 +731,15 @@ function App() {
       return
     }
     closeTab(tabId)
-  }, [closeTab])
+  }, [flushEditor, findTab, closeTab])
 
   const handleCloseConfirmSave = useCallback(async () => {
     const { tabId } = closeConfirm!
     setCloseConfirm(null)
-
-    const tab = tabsRef.current.find((t) => t.id === tabId)
-    if (!tab) return
-
-    let path = tab.filePath
-    if (!path) {
-      try {
-        path = await invoke<string | null>('save_file_dialog')
-        if (!path) return
-      } catch {
-        return
-      }
-    }
-
-    try {
-      const content = tab.viewMode === 'source' ? tab.sourceContent : tab.content
-      await invoke('write_file', { path, content })
-      closeTab(tabId)
-    } catch (e) {
-      console.error('Save failed:', e)
-    }
-  }, [closeConfirm, closeTab])
+    if (await saveTab(tabId, true) !== 'saved') return
+    flushEditor()
+    if (!findTab(tabId)?.isDirty) closeTab(tabId)
+  }, [closeConfirm, saveTab, flushEditor, findTab, closeTab])
 
   const handleCloseConfirmDiscard = useCallback(() => {
     const { tabId } = closeConfirm!
@@ -747,79 +751,57 @@ function App() {
     setCloseConfirm(null)
   }, [])
 
-  const handleEditorChange = useCallback((markdown: string) => {
-    if (justLoadedRef.current) return
-    // 宽限期：与 baseline（ready 时的归一化内容）相同的是初始化虚假回调；
-    // 不同的一定是用户真实输入，不能丢——立即退出宽限期并正常入账
-    if (editorBaselineRef.current !== null) {
-      if (markdown === editorBaselineRef.current) return
-      editorBaselineRef.current = null
-    }
-    updateTab(activeTabIdRef.current, { content: markdown, isDirty: true })
-  }, [updateTab])
+  // listener 回调只当作「内容可能变了」的信号，内容一律现读：
+  // 回调参数可能来自已被替换掉的旧编辑器实例
+  const handleEditorChange = useCallback(() => {
+    flushEditor()
+  }, [flushEditor])
 
   const handleSourceChange = useCallback((value: string) => {
-    updateTab(activeTabIdRef.current, { sourceContent: value, isDirty: true })
-  }, [updateTab])
+    const tab = findTab(activeTabIdRef.current)
+    if (tab) updateTab(tab.id, { text: value, isDirty: value !== tab.savedText })
+  }, [findTab, updateTab])
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))
   }, [])
 
   const toggleViewMode = useCallback(() => {
-    const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current)
+    const tab = findTab(activeTabIdRef.current)
     if (!tab) return
     // 两种方向都先记住当前模式的位置（WYSIWYG ↔ 源码各自独立记忆）
     captureViewState()
     if (tab.viewMode === 'wysiwyg') {
-      // 编辑器故障时回退到 tab 缓存内容，保证源码模式一定能进
-      const md = readEditorMarkdown() ?? tab.content
-      updateTab(tab.id, { viewMode: 'source', sourceContent: md })
+      flushEditor()
+      snapshotRef.current = null
+      updateTab(tab.id, { viewMode: 'source' })
     } else {
-      updateTab(tab.id, { viewMode: 'wysiwyg', content: tab.sourceContent })
+      updateTab(tab.id, { viewMode: 'wysiwyg' })
       resetEditor()
     }
-  }, [captureViewState, updateTab, resetEditor, readEditorMarkdown])
+  }, [findTab, captureViewState, flushEditor, updateTab, resetEditor])
 
-  // Auto-save every 3 minutes — now covers ALL dirty tabs with a file path,
-  // not just the active one (previously a background dirty tab was never saved)
+  // Auto-save every 3 minutes — all dirty tabs with a file path
   useEffect(() => {
     const id = setInterval(async () => {
+      flushEditor()
       for (const tab of tabsRef.current) {
-        if (!tab.isDirty || !tab.filePath) continue
-        let content = tab.viewMode === 'source' ? tab.sourceContent : tab.content
-        // 活动 WYSIWYG 标签直接取编辑器最新内容（state 可能滞后于打字）
-        if (tab.id === activeTabIdRef.current && tab.viewMode === 'wysiwyg') {
-          content = readEditorMarkdown() ?? content
-        }
-        try {
-          await invoke('write_file', { path: tab.filePath, content })
-          const mtime = await getFileMtime(tab.filePath)
-          // 竞态防御：保存期间用户又改过就保持 isDirty
-          const current = tabsRef.current.find((t) => t.id === tab.id)
-          const currentContent = current
-            ? (current.viewMode === 'source' ? current.sourceContent : current.content)
-            : content
-          if (currentContent === content) updateTab(tab.id, { isDirty: false, lastMtimeMs: mtime })
-        } catch (e) {
-          console.error('Auto-save failed:', tab.filePath, e)
-        }
+        if (tab.isDirty && tab.filePath) await saveTab(tab.id, false)
       }
     }, AUTO_SAVE_INTERVAL)
     return () => clearInterval(id)
-  }, [saveCurrentEditorContent, updateTab, readEditorMarkdown])
+  }, [flushEditor, saveTab])
 
-  // 编辑器就绪（Editor 每次挂载后回调一次，替代旧 100ms 轮询）：
-  // handle 提升为 state 供 Toolbar/TableControls 订阅；记录归一化 baseline，
-  // 宽限期内据此过滤 Milkdown 初始化时的虚假 markdownUpdated 回调
+  // 编辑器就绪（Editor 每次挂载后回调一次）：handle 提升为 state 供
+  // Toolbar/TableControls 订阅，并记下装载快照
   const handleEditorReady = useCallback(() => {
     const handle = editorRef.current
     if (!handle?.ready) return
     setEditorReady(true)
     setEditorHandle(handle)
-    editorBaselineRef.current = readEditorMarkdown()
-    justLoadedRef.current = false
-  }, [readEditorMarkdown])
+    const tab = findTab(activeTabIdRef.current)
+    if (tab) takeSnapshot(tab)
+  }, [findTab, takeSnapshot])
 
   // 切换标签页 / 视图模式后立即按记忆值定位：源码模式直接恢复 textarea 的
   // 光标与滚动；WYSIWYG 此时容器里还是即时预览，先大致定位，编辑器就绪后
@@ -977,7 +959,7 @@ function App() {
 
   // 标签拖拽排序
   const handleReorderTabs = useCallback((fromId: string, toId: string) => {
-    setTabs((prev) => {
+    commitTabs((prev) => {
       const from = prev.findIndex((t) => t.id === fromId)
       const to = prev.findIndex((t) => t.id === toId)
       if (from < 0 || to < 0) return prev
@@ -986,38 +968,34 @@ function App() {
       next.splice(to, 0, moved)
       return next
     })
-  }, [])
+  }, [commitTabs])
 
-  // 关闭其他 / 关闭右侧：未保存标签跳过并提示（避免无声丢失）
-  const handleCloseOthers = useCallback((tabId: string) => {
-    const others = tabsRef.current.filter((t) => t.id !== tabId)
-    const skipped = others.filter((t) => t.isDirty).length
-    setTabs((prev) => prev.filter((t) => t.id === tabId || t.isDirty))
+  // 批量关闭：未保存标签跳过并提示（避免无声丢失）
+  const closeMany = useCallback((keepId: string, shouldClose: (t: Tab, index: number) => boolean) => {
+    flushEditor()
+    const targets = tabsRef.current.filter(shouldClose)
+    if (targets.length === 0) return
+    const closing = new Set(targets.filter((t) => !t.isDirty).map((t) => t.id))
+    commitTabs((prev) => prev.filter((t) => !closing.has(t.id)))
+    const skipped = targets.length - closing.size
     if (skipped > 0) alert(`${skipped} 个未保存标签已跳过（请单独关闭并保存）`)
-    if (!others.some((t) => t.id === activeTabIdRef.current && t.isDirty)) {
-      if (activeTabIdRef.current !== tabId) switchToTab(tabId)
+    if (closing.has(activeTabIdRef.current)) {
+      activate(keepId)
+      resetEditor()
+      setFindOpen(false)
     }
-  }, [switchToTab])
+  }, [flushEditor, commitTabs, activate, resetEditor])
+
+  const handleCloseOthers = useCallback((tabId: string) => {
+    closeMany(tabId, (t) => t.id !== tabId)
+  }, [closeMany])
 
   const handleCloseToRight = useCallback((tabId: string) => {
     const idx = tabsRef.current.findIndex((t) => t.id === tabId)
-    if (idx < 0) return
-    const right = tabsRef.current.slice(idx + 1)
-    if (right.length === 0) return
-    const skipped = right.filter((t) => t.isDirty).length
-    setTabs((prev) => prev.filter((t) => {
-      const i = prev.findIndex((x) => x.id === t.id)
-      return i <= idx || t.isDirty
-    }))
-    if (skipped > 0) alert(`${skipped} 个未保存标签已跳过（请单独关闭并保存）`)
-    if (!right.some((t) => t.id === activeTabIdRef.current && t.isDirty)) {
-      if (activeTabIdRef.current !== tabId) switchToTab(tabId)
-    }
-  }, [switchToTab])
+    if (idx >= 0) closeMany(tabId, (_t, i) => i > idx)
+  }, [closeMany])
 
-  const currentContent = !activeTab
-    ? ''
-    : (activeTab.viewMode === 'source' ? activeTab.sourceContent : activeTab.content)
+  const currentContent = activeTab?.text ?? ''
 
   // 文档大纲：共享解析（parseOutline）+ 防抖 300ms，避免每次按键全文扫描
   const [outlineContent, setOutlineContent] = useState(currentContent)
@@ -1110,7 +1088,7 @@ function App() {
                   editor={editorHandle}
                   editorReady={editorReady}
                   textareaRef={sourceTextareaRef}
-                  content={activeTab.viewMode === 'source' ? activeTab.sourceContent : activeTab.content}
+                  content={activeTab.text}
                   onChange={handleSourceChange}
                   showReplace={findShowReplace}
                   onToggleShowReplace={setFindShowReplace}
@@ -1122,14 +1100,14 @@ function App() {
                   {!editorReady && (
                     <div
                       className="content-preview"
-                      dangerouslySetInnerHTML={{ __html: renderMarkdown(activeTab.content, [], getDocDir(activeTab.filePath)) }}
+                      dangerouslySetInnerHTML={{ __html: renderMarkdown(activeTab.text, [], getDocDir(activeTab.filePath)) }}
                     />
                   )}
                   <div style={editorReady ? undefined : { position: 'absolute', opacity: 0, pointerEvents: 'none' }}>
                     {EditorModule && (
                       <EditorModule
                         key={editorKey}
-                        defaultValue={activeTab.content}
+                        defaultValue={activeTab.text}
                         onChange={handleEditorChange}
                         editorRef={editorRef}
                         docDir={getDocDir(activeTab.filePath)}
@@ -1145,7 +1123,7 @@ function App() {
                 </main>
               ) : (
                 <SourceView
-                  value={activeTab.sourceContent}
+                  value={activeTab.text}
                   onChange={handleSourceChange}
                   textareaRef={sourceTextareaRef}
                 />

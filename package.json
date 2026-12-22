@@ -12,7 +12,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build && node scripts/copy-release.mjs"
+    "tauri:build": "tauri build && node scripts/copy-release.mjs",
+    "test:e2e": "vite build && node --test --test-concurrency=1 e2e/data-safety.e2e.mjs"
   },
   "dependencies": {
     "@codemirror/view": "^6.43.0",

@@ -190,12 +190,29 @@ export default function FindReplace({
   }
 
   const onInputKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
       e.preventDefault()
       if (e.shiftKey) goPrev()
       else goNext()
     }
   }
+
+  // 源码模式跳转要把焦点给 textarea 才能显示选区。匹配仍处于选中状态时，
+  // 回车继续跳转，而不是把匹配文字替换成换行
+  useEffect(() => {
+    const ta = textareaRef.current
+    if (mode !== 'source' || !ta) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter' || e.isComposing) return
+      const m = sourceMatches[sourceActive]
+      if (!m || ta.selectionStart !== m.from || ta.selectionEnd !== m.to) return
+      e.preventDefault()
+      if (e.shiftKey) goPrev()
+      else goNext()
+    }
+    ta.addEventListener('keydown', onKey)
+    return () => ta.removeEventListener('keydown', onKey)
+  })
 
   const matchLabel = useMemo(() => {
     if (!query) return ''

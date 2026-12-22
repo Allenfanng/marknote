@@ -48,6 +48,7 @@ import { diagramPlugin, diagramPluginKey } from '../lib/diagramPlugin'
 import { clearDiagramCache, setMermaidTheme } from '../lib/diagram'
 import { findPlugin, findPluginKey } from '../lib/findPlugin'
 import { swapDocument } from '../lib/swapDoc'
+import { applyMarkdownStyle } from '../lib/markdownStyle'
 import { resolveImgSrc } from '../lib/imgSrc'
 import { storePastedImage } from '../lib/imageInsert'
 import { readCspNonce } from '../lib/cspNonce'
@@ -235,6 +236,13 @@ function runTableOpImpl(
     }
     view.focus()
   })
+}
+
+/** 滚到当前匹配处。不能用 view.focus()：焦点一进正文，下一次回车就会替换掉选中的匹配 */
+function revealMatch(view: EditorView, from: number) {
+  const node = view.dom.querySelector('.find-match-active') ?? view.domAtPos(from).node
+  const el = node instanceof Element ? node : node.parentElement
+  el?.scrollIntoView({ block: 'center' })
 }
 
 interface EditorInnerProps {
@@ -465,6 +473,7 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
       .use(findPlugin)
       .use($view(imageSchema.node, () => makeImageNodeView(docDirRef)))
       .use(makeImagePastePlugin(docDirRef))
+    applyMarkdownStyle(crepe.editor)
 
     crepe.on((listener) => {
       listener.markdownUpdated((_ctx, markdown) => {
@@ -649,10 +658,9 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
         view.dispatch(
           view.state.tr
             .setMeta(findPluginKey, { type: 'active', active })
-            .setSelection(TextSelection.create(view.state.doc, m.from, m.to))
-            .scrollIntoView(),
+            .setSelection(TextSelection.create(view.state.doc, m.from, m.to)),
         )
-        view.focus()
+        revealMatch(view, m.from)
       })
     },
 
@@ -666,10 +674,9 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
         view.dispatch(
           view.state.tr
             .setMeta(findPluginKey, { type: 'active', active })
-            .setSelection(TextSelection.create(view.state.doc, m.from, m.to))
-            .scrollIntoView(),
+            .setSelection(TextSelection.create(view.state.doc, m.from, m.to)),
         )
-        view.focus()
+        revealMatch(view, m.from)
       })
     },
 
@@ -682,10 +689,9 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
         // insertText 不接受换行，压成空格（与多数编辑器一致）
         view.dispatch(
           view.state.tr
-            .insertText(replacement.replace(/\r?\n/g, ' '), m.from, m.to)
-            .scrollIntoView(),
+            .insertText(replacement.replace(/\r?\n/g, ' '), m.from, m.to),
         )
-        view.focus()
+        revealMatch(view, m.from)
       })
     },
 

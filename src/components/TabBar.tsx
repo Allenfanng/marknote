@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { Moon, Sun, Code2, Plus, X, FolderOpen, Copy, XCircle, Minimize2, Maximize2 } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
 import type { WidthMode } from '../App'
+import type { Eol } from '../lib/documentState'
 
 /** 标签页离开时的视图状态快照，切回时恢复（纯内存，随标签页存亡） */
 export interface TabViewState {
@@ -14,8 +15,11 @@ export interface TabViewState {
 export interface Tab {
   id: string
   filePath: string | null
-  content: string
-  sourceContent: string
+  /** 当前 markdown（LF）。WYSIWYG 活动标签的最新内容以编辑器为准，离开前由 App 读回 */
+  text: string
+  /** 磁盘上的内容（LF） */
+  savedText: string
+  eol: Eol
   isDirty: boolean
   viewMode: 'wysiwyg' | 'source'
   viewState?: TabViewState
@@ -25,6 +29,8 @@ export interface Tab {
   lastMtimeMs?: number | null
   /** 磁盘上的文件已被其他程序修改，待用户确认重新加载 */
   externalChanged?: boolean
+  /** 用户点过「忽略」的磁盘版本：只是不再提示，写盘前仍视为冲突 */
+  ignoredMtimeMs?: number | null
 }
 
 interface TabBarProps {

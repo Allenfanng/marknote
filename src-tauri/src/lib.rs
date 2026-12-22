@@ -372,6 +372,19 @@ async fn confirm_close(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 首次用新格式覆盖旧会话前备份一次：旧会话里可能有未保存草稿。
+fn backup_legacy_session(data_dir: &std::path::Path) -> std::io::Result<()> {
+    let path = data_dir.join("session.json");
+    let backup = data_dir.join("session.v1.bak.json");
+    if backup.exists() || !path.exists() {
+        return Ok(());
+    }
+    if !std::fs::read_to_string(&path)?.contains("\"version\":2") {
+        std::fs::copy(&path, &backup)?;
+    }
+    Ok(())
+}
+
 /// Persist the editing session (open tabs, view modes, unsaved drafts) as an
 /// opaque JSON blob. Structure is owned by the frontend; Rust just stores it.
 #[tauri::command]
@@ -382,6 +395,7 @@ async fn save_session(app: tauri::AppHandle, session: String) -> Result<(), Stri
         .await
         .map_err(|e| format!("Failed to create data dir: {}", e))?;
     let path = data_dir.join("session.json");
+    backup_legacy_session(&data_dir).map_err(|e| format!("Failed to back up session: {}", e))?;
     // Atomic write, same strategy as write_file
     let tmp = data_dir.join(".session.json.marknote-tmp");
     tokio::fs::write(&tmp, &session)
@@ -595,6 +609,33 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(normalize_path(&files[0]), normalize_path("C:/Docs/A.md"));
         assert_eq!(normalize_path(&files[1]), normalize_path("C:/Docs/B.md"));
+    }
+
+    #[test]
+    fn legacy_session_is_backed_up_once() {
+        let dir = std::env::temp_dir().join(format!("marknote-session-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = dir.join("session.json");
+        let backup = dir.join("session.v1.bak.json");
+        let _ = std::fs::remove_file(&backup);
+
+        std::fs::write(&session, r#"{"activeTabId":"tab-1","tabs":[]}"#).unwrap();
+        backup_legacy_session(&dir).unwrap();
+        assert!(std::fs::read_to_string(&backup).unwrap().contains("tab-1"));
+
+        // 备份只做一次，之后的旧格式内容不覆盖它
+        std::fs::write(&session, r#"{"activeTabId":"tab-9","tabs":[]}"#).unwrap();
+        backup_legacy_session(&dir).unwrap();
+        assert!(std::fs::read_to_string(&backup).unwrap().contains("tab-1"));
+
+        // 新格式不备份
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::write(&session, r#"{"version":2,"tabs":[]}"#).unwrap();
+        backup_legacy_session(&dir).unwrap();
+        assert!(!backup.exists());
+
+        std::fs::remove_file(&session).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
