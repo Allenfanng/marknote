@@ -31,6 +31,7 @@
 - 粘贴图片改走 Crepe upload 插件自定义 uploader：落盘到 `assets/` 并写相对路径（修复此前默认 uploader 写入 `blob:` URL 的问题）；切标签途中不串进别的文档
 - 状态栏显示文件编码；保存后按实际写入编码（UTF-8 / 保留 BOM）更新
 - `tsconfig.app.json` / `tsconfig.node.json` 开启 `strict`
+- 移除已无引用的 `src/lib/cspNonce.ts`
 
 ## v1.11.3（2026-11-22）
 
