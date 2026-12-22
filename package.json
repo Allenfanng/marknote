@@ -2,7 +2,7 @@
   "name": "marknote",
   "private": true,
   "license": "MIT",
-  "version": "1.11.3",
+  "version": "1.12.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

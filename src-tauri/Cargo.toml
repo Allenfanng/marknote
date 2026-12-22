@@ -1,6 +1,6 @@
 [package]
 name = "marknote"
-version = "1.11.3"
+version = "1.12.0"
 description = "A Typora-like Markdown editor"
 authors = ["Allen"]
 license = "MIT"
