@@ -6,6 +6,8 @@ interface StatusBarProps {
   fontSize: number
   /** 活动标签 id：切换标签时清空选中统计（而非每次输入都清） */
   tabId: string
+  /** 文件编码（打开时检测到的；保存后按实际写入的编码更新） */
+  encoding?: string
 }
 
 // Read the current text selection. Textareas (source mode) are not exposed by
@@ -25,7 +27,7 @@ declare global {
   }
 }
 
-export default function StatusBar({ content, fontSize, tabId }: StatusBarProps) {
+export default function StatusBar({ content, fontSize, tabId, encoding }: StatusBarProps) {
   const [selectionText, setSelectionText] = useState('')
   const [startupMs, setStartupMs] = useState(0)
 
@@ -77,6 +79,12 @@ export default function StatusBar({ content, fontSize, tabId }: StatusBarProps) 
       <span className="status-divider">|</span>
       <span className="status-item">词数: {stats.words}</span>
       <span className="status-divider">|</span>
+      {encoding && (
+        <>
+          <span className="status-item">编码: {encoding}</span>
+          <span className="status-divider">|</span>
+        </>
+      )}
       <span className="status-item">软件启动时间：{startupMs}ms</span>
       <span className="status-divider">|</span>
       <span className="status-item">字号: {fontSize}px (Ctrl+滚轮缩放)</span>

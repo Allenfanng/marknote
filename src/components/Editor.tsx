@@ -1,7 +1,7 @@
 import { useRef, useImperativeHandle, useState, useEffect } from 'react'
 import { Crepe } from '@milkdown/crepe'
 import { Milkdown, MilkdownProvider, useEditor } from '@milkdown/react'
-import { $node, $prose, $remark, $view, callCommand } from '@milkdown/utils'
+import { $node, $remark, $view, callCommand } from '@milkdown/utils'
 import frontmatter from 'remark-frontmatter'
 import {
   toggleStrongCommand,
@@ -39,10 +39,11 @@ import {
   TableMap,
   tableEditingKey,
 } from '@milkdown/kit/prose/tables'
-import { Plugin, Selection, TextSelection } from '@milkdown/kit/prose/state'
+import { Selection, TextSelection } from '@milkdown/kit/prose/state'
 import type { EditorView, NodeView } from '@milkdown/kit/prose/view'
 import type { Node as PMNode } from '@milkdown/kit/prose/model'
 import { commandsCtx, editorViewCtx, parserCtx, type Editor as MilkdownEditor } from '@milkdown/kit/core'
+import { uploadConfig } from '@milkdown/kit/plugin/upload'
 import { EditorView as CodeMirrorView } from '@codemirror/view'
 import { diagramPlugin, diagramPluginKey } from '../lib/diagramPlugin'
 import { clearDiagramCache, setMermaidTheme } from '../lib/diagram'
@@ -286,33 +287,6 @@ function makeImageNodeView(docDirRef: React.RefObject<string | null>) {
   }
 }
 
-/** 粘贴图片：剪贴板二进制图片 → assets/ 落盘（或 data URI 兜底）→ 插入 image 节点。
- *  docDir 同样用 ref 运行时读取，保证首次保存后立即落盘到正确目录。 */
-function makeImagePastePlugin(docDirRef: React.RefObject<string | null>) {
-  return $prose(() => {
-    return new Plugin({
-      props: {
-        handlePaste: (view, event) => {
-          const files = Array.from(event.clipboardData?.files ?? []).filter((f) => f.type.startsWith('image/'))
-          if (files.length === 0) return false
-          event.preventDefault()
-          void (async () => {
-            for (const file of files) {
-              const src = await storePastedImage(file, docDirRef.current)
-              if (!src) continue
-              const type = view.state.schema.nodes.image
-              if (!type) continue
-              view.dispatch(view.state.tr.replaceSelectionWith(type.create({ src })))
-              view.focus()
-            }
-          })()
-          return true
-        },
-      },
-    })
-  })
-}
-
 /**
  * 表格内拖选：关掉 prosemirror-tables 的「拖拽 → 整格选择」（CellSelection），
  * 让跨格拖选回归浏览器原生文本选择（Typora 风格：文字带选中高亮、可复制
@@ -390,6 +364,8 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
   // 用 ref 让图片 nodeView / 粘贴插件总读到最新目录（新文档首次保存后即生效）
   const docDirRef = useRef(docDir)
   useEffect(() => { docDirRef.current = docDir }, [docDir])
+  // 编辑器里当前是哪份文档的序号：每次整体换文档 +1
+  const docEpochRef = useRef(0)
   // 工具栏激活态订阅者（事件驱动，见 crepe.on 的 selectionUpdated/updated）
   const stateSubscribersRef = useRef(new Set<() => void>())
   // 就绪只通知一次（每次挂载）：initialized 翻转后 ref 挡住后续重放
@@ -459,13 +435,34 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
       },
     })
 
+    // 粘贴/拖入图片交给 Crepe 自带的 upload 插件，但换个 uploader：
+    // 默认实现只给 blob: URL（保存进 markdown 就失效），这里落盘到文档的 assets/。
+    // upload 插件用占位节点等结果，换文档后占位符随插件状态一起重置，不会串档。
+    crepe.editor.config((ctx) => {
+      ctx.update(uploadConfig.key, (prev) => ({
+        ...prev,
+        enableHtmlFileUploader: true,
+        uploader: async (files, schema) => {
+          const dir = docDirRef.current
+          const epoch = docEpochRef.current
+          const nodes: PMNode[] = []
+          for (const file of Array.from(files)) {
+            if (!file.type.startsWith('image/')) continue
+            const src = await storePastedImage(file, dir)
+            if (!src || docEpochRef.current !== epoch) continue
+            const type = schema.nodes.image
+            if (type) nodes.push(type.create({ src }))
+          }
+          return nodes
+        },
+      }))
+    })
     crepe.editor
       .use(remarkFrontmatterPlugin)
       .use(frontmatterNode)
       .use(diagramPlugin)
       .use(findPlugin)
       .use($view(imageSchema.node, () => makeImageNodeView(docDirRef)))
-      .use(makeImagePastePlugin(docDirRef))
     applyMarkdownStyle(crepe.editor)
 
     crepe.on((listener) => {
@@ -526,6 +523,7 @@ function EditorInner({ defaultValue, onChange, editorRef, docDir, onReady }: Edi
         const view = ctx.get(editorViewCtx)
         const doc = parser(md)
         if (!doc) return
+        docEpochRef.current += 1
         swapDocument(view, doc)
       })
       // updateState 不产生 transaction，工具栏激活态等订阅者收不到

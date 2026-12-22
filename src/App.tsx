@@ -269,31 +269,47 @@ function App() {
     requestAnimationFrame(apply)
   }, [])
 
-  // 统一的切换标签路径：捕获离开状态 → 读回内容 → 激活目标标签。
-  // 两个都是 WYSIWYG 且编辑器就绪 → 实例常驻、换文档（无重建/无预览闪烁）；
-  // 否则（涉及源码模式/编辑器未就绪）走重建。点击/侧边栏/拖放/滚轮都走这里。
+  /** 把常驻编辑器换到指定 WYSIWYG 标签。编辑器未就绪返回 false，由调用方重建 */
+  const swapToTab = useCallback((tab: Tab): boolean => {
+    const handle = editorRef.current
+    if (!handle?.ready || tab.viewMode !== 'wysiwyg') return false
+    // swapDocument：swap 事务覆盖遗留回调 + updateState 清 undo 栈、
+    // 重置查找高亮/图表装饰/listener prevDoc
+    handle.setMarkdown(tab.text, getDocDir(tab.filePath))
+    takeSnapshot(tab)
+    restoreWysiwygViewState(tab.viewState, tab.id)
+    return true
+  }, [takeSnapshot, restoreWysiwygViewState])
+
+  /**
+   * 激活标签后同步编辑器：WYSIWYG 换文档（实例常驻，不重建），源码模式清空
+   * 快照、编辑器留在 DOM 里隐藏（切回时直接换文档，不重新初始化）。
+   */
+  const showTab = useCallback((tab: Tab | undefined) => {
+    if (!tab) {
+      resetEditor()
+      return
+    }
+    if (tab.viewMode === 'wysiwyg') {
+      if (!swapToTab(tab)) resetEditor()
+    } else {
+      snapshotRef.current = null
+    }
+  }, [swapToTab, resetEditor])
+
+  // 统一的切换标签路径：捕获离开状态 → 读回内容 → 激活目标标签 → 换文档
   const switchToTab = useCallback((tabId: string) => {
     if (tabId === activeTabIdRef.current) return
-    const fromTab = findTab(activeTabIdRef.current)
     const toTab = findTab(tabId)
     if (!toTab) return
     captureViewState()
     flushEditor()
     activate(tabId)
-    const handle = editorRef.current
-    if (handle?.ready && fromTab?.viewMode === 'wysiwyg' && toTab.viewMode === 'wysiwyg') {
-      // swapDocument：swap 事务覆盖遗留回调 + updateState 清 undo 栈、
-      // 重置查找高亮/图表装饰/listener prevDoc
-      handle.setMarkdown(toTab.text, getDocDir(toTab.filePath))
-      takeSnapshot(toTab)
-      restoreWysiwygViewState(toTab.viewState, tabId)
-    } else {
-      resetEditor()
-    }
+    showTab(toTab)
     // 查找面板与标签绑定，切走即关闭
     setFindOpen(false)
     setFindShowReplace(false)
-  }, [findTab, captureViewState, flushEditor, activate, takeSnapshot, resetEditor, restoreWysiwygViewState])
+  }, [findTab, captureViewState, flushEditor, activate, showTab])
 
   useEffect(() => {
     document.body.setAttribute('data-theme', theme)
@@ -355,13 +371,13 @@ function App() {
         commitTabs((prev) => [...prev, newTab])
       }
       activate(targetTabId)
-      resetEditor()
+      showTab(findTab(targetTabId))
       invoke('add_recent_file', { path }).catch(console.error)
     } catch (e) {
       console.error('Failed to load file:', e)
       alert('打开文件失败：' + path + '\n\n' + e)
     }
-  }, [switchToTab, flushEditor, updateTab, captureViewState, commitTabs, activate, resetEditor])
+  }, [switchToTab, flushEditor, updateTab, captureViewState, commitTabs, activate, showTab, findTab])
 
   // 会话恢复：上次打开的标签（含未保存草稿与各自的滚动位置）。
   // 文件一律重读磁盘；未保存标签在其上叠加草稿
@@ -490,11 +506,11 @@ function App() {
         ignoredMtimeMs: null,
         viewState: undefined,
       })
-      if (activeTabIdRef.current === tab.id) resetEditor()
+      if (activeTabIdRef.current === tab.id) showTab(findTab(tab.id))
     } catch (e) {
       alert('重新加载失败：' + e)
     }
-  }, [findTab, updateTab, resetEditor])
+  }, [findTab, updateTab, showTab])
 
   // 外部变更提示条：忽略只是收起提示，基准版本不变，写盘前仍会确认
   const handleIgnoreExternalChange = useCallback(async () => {
@@ -543,6 +559,8 @@ function App() {
       const latest = findTab(tabId)
       if (!latest) return 'cancelled'
       const { text } = latest
+      // 非 BOM 文件一律按 UTF-8 写回（GBK/UTF-16 保存后转码），状态栏要如实反映
+      const writtenEncoding = latest.encoding === 'UTF-8 (BOM)' ? 'UTF-8 (BOM)' : 'UTF-8'
       await invoke('write_file', { path, content: toDisk(text, latest.eol, latest.encoding) })
       const mtime = await getFileMtime(path)
 
@@ -558,6 +576,7 @@ function App() {
       updateTab(tabId, {
         filePath: path,
         savedText: text,
+        encoding: writtenEncoding,
         isDirty: current?.text !== text,
         lastMtimeMs: mtime,
         externalChanged: false,
@@ -708,20 +727,27 @@ function App() {
     const newTab = createTab({ text, savedText: text })
     commitTabs((prev) => [...prev, newTab])
     activate(newTab.id)
-    resetEditor()
-  }, [captureViewState, flushEditor, commitTabs, activate, resetEditor])
+    showTab(newTab)
+  }, [captureViewState, flushEditor, commitTabs, activate, showTab])
 
   const closeTab = useCallback((tabId: string) => {
     const idx = tabsRef.current.findIndex((t) => t.id === tabId)
     if (idx < 0) return
+    const closingActive = tabId === activeTabIdRef.current
     commitTabs((prev) => prev.filter((t) => t.id !== tabId))
-    if (tabId === activeTabIdRef.current) {
+    if (closingActive) {
       // 全部关闭 → 空状态（不自动新建）；否则激活相邻标签
       const remaining = tabsRef.current
-      activate(remaining.length === 0 ? '' : remaining[Math.min(idx, remaining.length - 1)].id)
-      resetEditor()
+      if (remaining.length === 0) {
+        activate('')
+        showTab(undefined)
+      } else {
+        const next = remaining[Math.min(idx, remaining.length - 1)]
+        activate(next.id)
+        showTab(next)
+      }
     }
-  }, [commitTabs, activate, resetEditor])
+  }, [commitTabs, activate, showTab])
 
   const handleTabClose = useCallback((tabId: string) => {
     flushEditor()
@@ -779,9 +805,10 @@ function App() {
       updateTab(tab.id, { viewMode: 'source' })
     } else {
       updateTab(tab.id, { viewMode: 'wysiwyg' })
-      resetEditor()
+      // 编辑器一直挂载在 DOM 里（源码模式下隐藏），直接把源码文本换进去
+      showTab({ ...tab, viewMode: 'wysiwyg' })
     }
-  }, [findTab, captureViewState, flushEditor, updateTab, resetEditor])
+  }, [findTab, captureViewState, flushEditor, updateTab, showTab])
 
   // Auto-save every 3 minutes — all dirty tabs with a file path
   useEffect(() => {
@@ -802,7 +829,8 @@ function App() {
     setEditorReady(true)
     setEditorHandle(handle)
     const tab = findTab(activeTabIdRef.current)
-    if (tab) takeSnapshot(tab)
+    if (tab && tab.viewMode === 'wysiwyg') takeSnapshot(tab)
+    else snapshotRef.current = null
   }, [findTab, takeSnapshot])
 
   // 切换标签页 / 视图模式后立即按记忆值定位：源码模式直接恢复 textarea 的
@@ -1004,10 +1032,10 @@ function App() {
     if (skipped > 0) alert(`${skipped} 个未保存标签已跳过（请单独关闭并保存）`)
     if (closing.has(activeTabIdRef.current)) {
       activate(keepId)
-      resetEditor()
+      showTab(findTab(keepId))
       setFindOpen(false)
     }
-  }, [flushEditor, commitTabs, activate, resetEditor])
+  }, [flushEditor, commitTabs, activate, showTab, findTab])
 
   const handleCloseOthers = useCallback((tabId: string) => {
     closeMany(tabId, (t) => t.id !== tabId)
@@ -1125,40 +1153,46 @@ function App() {
                   onClose={() => setFindOpen(false)}
                 />
               )}
-              {activeTab.viewMode === 'wysiwyg' ? (
-                <main className="editor-container" ref={editorScrollRef}>
-                  {!editorReady && (
-                    <div
-                      className="content-preview"
-                      dangerouslySetInnerHTML={{ __html: renderMarkdown(activeTab.text, [], getDocDir(activeTab.filePath)) }}
+              {/* 编辑器常驻：源码模式下只隐藏，不卸载，切回时直接换文档 */}
+              <main
+                className="editor-container"
+                ref={editorScrollRef}
+                style={activeTab.viewMode === 'source' ? { display: 'none' } : undefined}
+              >
+                {activeTab.viewMode === 'wysiwyg' && !editorReady && (
+                  <div
+                    className="content-preview"
+                    dangerouslySetInnerHTML={{ __html: renderMarkdown(activeTab.text, [], getDocDir(activeTab.filePath)) }}
+                  />
+                )}
+                <div style={editorReady ? undefined : { position: 'absolute', opacity: 0, pointerEvents: 'none' }}>
+                  {EditorModule && (
+                    <EditorModule
+                      key={editorKey}
+                      defaultValue={activeTab.text}
+                      onChange={handleEditorChange}
+                      editorRef={editorRef}
+                      docDir={getDocDir(activeTab.filePath)}
+                      onReady={handleEditorReady}
                     />
                   )}
-                  <div style={editorReady ? undefined : { position: 'absolute', opacity: 0, pointerEvents: 'none' }}>
-                    {EditorModule && (
-                      <EditorModule
-                        key={editorKey}
-                        defaultValue={activeTab.text}
-                        onChange={handleEditorChange}
-                        editorRef={editorRef}
-                        docDir={getDocDir(activeTab.filePath)}
-                        onReady={handleEditorReady}
-                      />
-                    )}
-                  </div>
+                </div>
+                {activeTab.viewMode === 'wysiwyg' && (
                   <TableControls
                     containerRef={editorScrollRef}
                     editor={editorHandle}
                     enabled={editorReady}
                   />
-                </main>
-              ) : (
+                )}
+              </main>
+              {activeTab.viewMode === 'source' && (
                 <SourceView
                   value={activeTab.text}
                   onChange={handleSourceChange}
                   textareaRef={sourceTextareaRef}
                 />
               )}
-              <StatusBar content={currentContent} fontSize={fontSize} tabId={activeTabId} />
+              <StatusBar content={currentContent} fontSize={fontSize} tabId={activeTabId} encoding={activeTab.encoding} />
             </>
           )}
         </div>

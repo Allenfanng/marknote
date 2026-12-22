@@ -71,6 +71,9 @@ function mockBackend(seed) {
           m.files[args.path] = args.content
           m.mtimes[args.path] = (m.mtimes[args.path] || 1) + 1
           return null
+        case 'save_image_asset':
+          await wait(m.imageDelay)
+          return 'assets/img-test.png'
         case 'get_file_mtimes': return args.paths.map((p) => (p in m.files ? m.mtimes[p] || 1 : null))
         case 'save_file_dialog': return 'C:/docs/new.md'
         case 'export_html':
